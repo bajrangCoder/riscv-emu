@@ -1,0 +1,11 @@
+[package]
+name = "riscv-emu-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "riscv-emu"
+path = "src/main.rs"
+
+[dependencies]
+riscv-emu-core = { path = "../core" }

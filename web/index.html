@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>riscv-emu</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Inter:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <div class="chip" aria-hidden="true">RV<br />64</div>
+        <div>
+          <h1>riscv-emu</h1>
+          <p>RV64IMAC CPU in Rust, running in your browser via WebAssembly</p>
+        </div>
+      </div>
+      <span id="status" class="pill" data-state="booting">Booting</span>
+    </header>
+
+    <main class="layout">
+      <section class="screen" id="screen">
+        <div class="screen-bar">
+          <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span id="image-name" class="screen-title">hello.elf</span>
+          <span class="screen-hint">uart0 · click to type</span>
+        </div>
+        <div id="terminal" class="terminal"></div>
+      </section>
+
+      <aside class="side">
+        <section class="panel">
+          <div class="controls">
+            <button id="btn-run" class="btn btn-primary" disabled>Pause</button>
+            <button id="btn-step" class="btn" disabled title="Execute one instruction (while paused)">Step</button>
+            <button id="btn-reset" class="btn" disabled>Reset</button>
+            <label class="btn btn-ghost" title="Boot your own RISC-V ELF">
+              Load ELF
+              <input id="file" type="file" hidden />
+            </label>
+          </div>
+
+          <div class="speed">
+            <div class="speed-value"><span id="mips">0.0</span><small>MIPS</small></div>
+            <canvas id="spark" class="spark" aria-hidden="true"></canvas>
+          </div>
+
+          <dl class="stats">
+            <div><dt>pc</dt><dd id="pc">—</dd></div>
+            <div><dt>next</dt><dd id="next">—</dd></div>
+            <div><dt>instructions</dt><dd id="instret">0</dd></div>
+            <div><dt>mode</dt><dd id="mode">—</dd></div>
+          </dl>
+        </section>
+
+        <section class="panel panel-regs">
+          <h2>Registers</h2>
+          <div id="regs" class="regs"></div>
+        </section>
+      </aside>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

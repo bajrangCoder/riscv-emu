@@ -1,0 +1,8 @@
+target/
+node_modules/
+web/dist/
+web/src/pkg/
+web/public/hello.elf
+.DS_Store
+tests/riscv-tests/
+.claude/

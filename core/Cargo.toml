@@ -1,0 +1,7 @@
+[package]
+name = "riscv-emu-core"
+version = "0.1.0"
+edition = "2021"
+description = "RV64IMAC emulator core: CPU, bus and devices. No platform dependencies."
+
+[dependencies]
