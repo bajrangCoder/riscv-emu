@@ -78,6 +78,10 @@ impl Cpu {
     /// Execute one instruction. On error, `pc` still points at the faulting instruction.
     #[inline(always)]
     pub fn step(&mut self) -> Result<(), Exception> {
+        if let Some(irq) = self.pending_interrupt() {
+            self.trap(irq, 0, true);
+            return Ok(());
+        }
         let (inst, len) = self.fetch()?;
         self.next_pc = self.pc.wrapping_add(len);
         if let Err(e) = self.execute(inst, len) {
@@ -98,24 +102,70 @@ impl Cpu {
         Ok(())
     }
 
-    /// Enter the machine-mode trap handler. Fails if none is installed.
+    /// Deliver a synchronous exception. Fails if no handler is installed.
     pub fn take_trap(&mut self, e: Exception) -> Result<(), Exception> {
-        let mtvec = self.csr.read(csr::MTVEC);
-        if mtvec == 0 {
-            return Err(e);
+        if self.trap(e.code(), e.tval(), false) {
+            Ok(())
+        } else {
+            Err(e)
         }
-        self.csr.write(csr::MEPC, self.pc);
-        self.csr.write(csr::MCAUSE, e.code());
-        self.csr.write(csr::MTVAL, e.tval());
-        let ms = self.csr.read(csr::MSTATUS);
-        let mie = (ms & csr::MSTATUS_MIE) >> 3;
-        let ms = (ms & !(csr::MSTATUS_MIE | csr::MSTATUS_MPIE | csr::MSTATUS_MPP))
-            | mie << 7
-            | (self.mode as u64) << 11;
-        self.csr.write(csr::MSTATUS, ms);
-        self.mode = MODE_MACHINE;
-        self.pc = mtvec & !3; // direct mode (vectored only matters for interrupts)
-        Ok(())
+    }
+
+    /// The highest-priority interrupt that is pending, enabled and allowed to
+    /// preempt the current privilege mode.
+    #[inline(always)]
+    fn pending_interrupt(&self) -> Option<u64> {
+        let pending = self.csr.raw(csr::MIP) & self.csr.raw(csr::MIE);
+        if pending == 0 {
+            return None;
+        }
+        let ms = self.status();
+        let delegated = self.csr.raw(csr::MIDELEG);
+        // A lower privilege level is always interruptible by a higher one;
+        // the same level only when its global enable bit is set.
+        let m_enabled = self.mode < MODE_MACHINE || ms & csr::MSTATUS_MIE != 0;
+        let s_enabled = self.mode < MODE_SUPERVISOR || (self.mode == MODE_SUPERVISOR && ms & csr::MSTATUS_SIE != 0);
+        use csr::{IRQ_MEI, IRQ_MSI, IRQ_MTI, IRQ_SEI, IRQ_SSI, IRQ_STI};
+        [IRQ_MEI, IRQ_MSI, IRQ_MTI, IRQ_SEI, IRQ_SSI, IRQ_STI].into_iter().find(|&irq| {
+            pending >> irq & 1 == 1 && if delegated >> irq & 1 == 1 { s_enabled } else { m_enabled }
+        })
+    }
+
+    /// Enter a trap handler: S-mode if the cause is delegated and we're not in
+    /// M-mode, otherwise M-mode. Returns false if the target has no handler.
+    fn trap(&mut self, cause: u64, tval: u64, interrupt: bool) -> bool {
+        let deleg = self.csr.raw(if interrupt { csr::MIDELEG } else { csr::MEDELEG });
+        let to_s = self.mode <= MODE_SUPERVISOR && deleg >> cause & 1 == 1;
+        let (tvec_csr, epc, cause_csr, tval_csr) = if to_s {
+            (csr::STVEC, csr::SEPC, csr::SCAUSE, csr::STVAL)
+        } else {
+            (csr::MTVEC, csr::MEPC, csr::MCAUSE, csr::MTVAL)
+        };
+        let tvec = self.csr.raw(tvec_csr);
+        if tvec == 0 && !interrupt {
+            return false;
+        }
+        self.csr.set_raw(epc, self.pc);
+        self.csr.set_raw(cause_csr, cause | (interrupt as u64) << 63);
+        self.csr.set_raw(tval_csr, tval);
+
+        let ms = self.status();
+        let ms = if to_s {
+            let sie = (ms & csr::MSTATUS_SIE) >> 1;
+            (ms & !(csr::MSTATUS_SIE | csr::MSTATUS_SPIE | csr::MSTATUS_SPP))
+                | sie << 5
+                | (self.mode as u64 & 1) << 8
+        } else {
+            let mie = (ms & csr::MSTATUS_MIE) >> 3;
+            (ms & !(csr::MSTATUS_MIE | csr::MSTATUS_MPIE | csr::MSTATUS_MPP)) | mie << 7 | (self.mode as u64) << 11
+        };
+        self.csr.set_raw(csr::MSTATUS, ms);
+        self.mode = if to_s { MODE_SUPERVISOR } else { MODE_MACHINE };
+
+        // Vectored mode (tvec[0] = 1) only applies to interrupts.
+        let base = tvec & !3;
+        self.pc = if interrupt && tvec & 1 == 1 { base + 4 * cause } else { base };
+        true
     }
 
     fn execute(&mut self, inst: u32, len: u64) -> Result<(), Exception> {
@@ -354,14 +404,30 @@ impl Cpu {
         if writes && Csr::is_read_only(addr) {
             return false;
         }
-        // User-mode counters (cycle, time, instret, hpmcounterN) are gated by mcounteren.
-        if self.mode < MODE_MACHINE && (csr::CYCLE..=0xc1f).contains(&addr) {
-            return self.csr.read(csr::MCOUNTEREN) >> (addr - csr::CYCLE) & 1 == 1;
+        // mstatus.TVM traps S-mode satp accesses (so a hypervisor-ish M-mode can emulate them).
+        if addr == csr::SATP && self.mode == MODE_SUPERVISOR && self.status() & csr::MSTATUS_TVM != 0 {
+            return false;
+        }
+        // Counters (cycle, time, instret, hpmcounterN): S needs mcounteren, U needs both.
+        if (csr::CYCLE..=0xc1f).contains(&addr) {
+            let bit = addr - csr::CYCLE;
+            if self.mode < MODE_MACHINE && self.csr.raw(csr::MCOUNTEREN) >> bit & 1 == 0 {
+                return false;
+            }
+            if self.mode == MODE_USER && self.csr.raw(csr::SCOUNTEREN) >> bit & 1 == 0 {
+                return false;
+            }
         }
         true
     }
 
+    #[inline(always)]
+    fn status(&self) -> u64 {
+        self.csr.raw(csr::MSTATUS)
+    }
+
     fn system(&mut self, inst: u32, rd: usize, rs1: usize, f3: u32, a: u64) -> Result<(), Exception> {
+        let illegal = Exception::IllegalInstruction(inst as u64);
         if f3 == 0 {
             match inst {
                 0x0000_0073 => {
@@ -375,19 +441,53 @@ impl Cpu {
                 0x3020_0073 => {
                     // MRET
                     if self.mode != MODE_MACHINE {
-                        return Err(Exception::IllegalInstruction(inst as u64));
+                        return Err(illegal);
                     }
-                    let ms = self.csr.read(csr::MSTATUS);
+                    let ms = self.status();
                     let mpp = (ms & csr::MSTATUS_MPP) >> 11;
                     let mpie = (ms & csr::MSTATUS_MPIE) >> 7;
-                    let ms = (ms & !(csr::MSTATUS_MIE | csr::MSTATUS_MPP)) | mpie << 3 | csr::MSTATUS_MPIE;
-                    self.csr.write(csr::MSTATUS, ms);
+                    let mut ms = (ms & !(csr::MSTATUS_MIE | csr::MSTATUS_MPP)) | mpie << 3 | csr::MSTATUS_MPIE;
+                    if mpp != MODE_MACHINE as u64 {
+                        ms &= !csr::MSTATUS_MPRV;
+                    }
+                    self.csr.set_raw(csr::MSTATUS, ms);
                     self.mode = mpp as u8;
-                    self.next_pc = self.csr.read(csr::MEPC);
+                    self.next_pc = self.csr.raw(csr::MEPC);
                 }
-                0x1050_0073 => {} // WFI: no interrupts yet, so treat as a hint
-                _ if inst >> 25 == 0x09 => {} // SFENCE.VMA: no TLB yet
-                _ => return Err(Exception::IllegalInstruction(inst as u64)),
+                0x1020_0073 => {
+                    // SRET
+                    let ms = self.status();
+                    if self.mode == MODE_USER || (self.mode == MODE_SUPERVISOR && ms & csr::MSTATUS_TSR != 0) {
+                        return Err(illegal);
+                    }
+                    let spp = (ms & csr::MSTATUS_SPP) >> 8;
+                    let spie = (ms & csr::MSTATUS_SPIE) >> 5;
+                    let ms = (ms & !(csr::MSTATUS_SIE | csr::MSTATUS_SPP | csr::MSTATUS_MPRV))
+                        | spie << 1
+                        | csr::MSTATUS_SPIE;
+                    self.csr.set_raw(csr::MSTATUS, ms);
+                    self.mode = spp as u8;
+                    self.next_pc = self.csr.raw(csr::SEPC);
+                }
+                0x1050_0073 => {
+                    // WFI: illegal from U, and from S when mstatus.TW is set.
+                    // Otherwise a hint; interrupts are checked before every instruction anyway.
+                    if self.mode == MODE_USER
+                        || (self.mode == MODE_SUPERVISOR && self.status() & csr::MSTATUS_TW != 0)
+                    {
+                        return Err(illegal);
+                    }
+                }
+                _ if inst >> 25 == 0x09 && (inst >> 7) & 0x1f == 0 => {
+                    // SFENCE.VMA: no TLB yet, but the privilege rules still apply.
+                    if self.mode == MODE_USER
+                        || !csr::VM_SUPPORTED
+                        || (self.mode == MODE_SUPERVISOR && self.status() & csr::MSTATUS_TVM != 0)
+                    {
+                        return Err(illegal);
+                    }
+                }
+                _ => return Err(illegal),
             }
             return Ok(());
         }

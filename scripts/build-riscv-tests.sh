@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/tests/riscv-tests/src"
 OUT="$ROOT/tests/riscv-tests/build"
-SUITES="${SUITES:-rv64ui rv64um rv64ua rv64uc rv64mi}"
+SUITES="${SUITES:-rv64ui rv64um rv64ua rv64uc rv64mi rv64si}"
 
 CLANG="${CLANG:-}"
 if [ -z "$CLANG" ]; then
