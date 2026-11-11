@@ -70,6 +70,16 @@ impl Emulator {
         self.m.cpu.regs.to_vec()
     }
 
+    /// Let real time pass while the guest is idle (10 MHz timer ticks).
+    pub fn advance_time(&mut self, ticks: f64) {
+        self.m.advance_time(ticks as u64);
+    }
+
+    /// Guest uptime according to the CLINT timer.
+    pub fn uptime_ms(&self) -> f64 {
+        (self.m.cpu.bus.clint.mtime / 10_000) as f64
+    }
+
     /// Execute exactly one instruction (for the Step button).
     pub fn step(&mut self) {
         self.m.step();

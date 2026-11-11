@@ -27,6 +27,8 @@ pub struct Cpu {
     reservation: Option<u64>,
     /// PC of the next instruction; jumps and branches overwrite it.
     next_pc: u64,
+    /// Stalled in WFI until an interrupt becomes pending (in mip & mie).
+    pub wfi: bool,
 }
 
 impl Cpu {
@@ -39,6 +41,7 @@ impl Cpu {
             bus,
             reservation: None,
             next_pc: DRAM_BASE,
+            wfi: false,
         }
     }
 
@@ -78,6 +81,14 @@ impl Cpu {
     /// Execute one instruction. On error, `pc` still points at the faulting instruction.
     #[inline(always)]
     pub fn step(&mut self) -> Result<(), Exception> {
+        if self.wfi {
+            // WFI wakes on any locally enabled pending interrupt, even if it
+            // is globally disabled (then execution just continues after WFI).
+            if self.csr.raw(csr::MIP) & self.csr.raw(csr::MIE) == 0 {
+                return Ok(());
+            }
+            self.wfi = false;
+        }
         if let Some(irq) = self.pending_interrupt() {
             self.trap(irq, 0, true);
             return Ok(());
@@ -471,11 +482,14 @@ impl Cpu {
                 }
                 0x1050_0073 => {
                     // WFI: illegal from U, and from S when mstatus.TW is set.
-                    // Otherwise a hint; interrupts are checked before every instruction anyway.
                     if self.mode == MODE_USER
                         || (self.mode == MODE_SUPERVISOR && self.status() & csr::MSTATUS_TW != 0)
                     {
                         return Err(illegal);
+                    }
+                    // Stall until an interrupt is pending; the host can sleep meanwhile.
+                    if self.csr.raw(csr::MIP) & self.csr.raw(csr::MIE) == 0 {
+                        self.wfi = true;
                     }
                 }
                 _ if inst >> 25 == 0x09 && (inst >> 7) & 0x1f == 0 => {
@@ -500,7 +514,8 @@ impl Cpu {
         if !self.csr_accessible(addr, writes) {
             return Err(Exception::IllegalInstruction(inst as u64));
         }
-        let old = self.csr.read(addr);
+        // `time` is the CLINT's mtime; everything else lives in the CSR file.
+        let old = if addr == csr::TIME { self.bus.clint.mtime } else { self.csr.read(addr) };
         let new = match f3 & 3 {
             1 => Some(src),                                   // CSRRW(I)
             2 => (rs1 != 0).then_some(old | src),             // CSRRS(I)

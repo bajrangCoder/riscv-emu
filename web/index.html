@@ -27,7 +27,10 @@
       <section class="screen" id="screen">
         <div class="screen-bar">
           <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-          <span id="image-name" class="screen-title">hello.elf</span>
+          <select id="guest" class="guest-select" aria-label="Guest program">
+            <option value="kernel.elf">kernel.elf · preemptive mini-OS</option>
+            <option value="hello.elf">hello.elf · bare-metal shell</option>
+          </select>
           <span class="screen-hint">uart0 · click to type</span>
         </div>
         <div id="terminal" class="terminal"></div>

@@ -89,20 +89,48 @@ impl Machine {
                 return;
             }
         }
-        if let Some(reason) = self.cpu.bus.test.exit.take() {
-            self.status = Status::Exited(reason);
+        // Hot path: a timer tick only needs the mtime >= mtimecmp comparison.
+        // Exit requests and the full interrupt recompute (UART -> PLIC ->
+        // MEIP/SEIP) are only looked at after a device register was touched.
+        if self.cpu.bus.clint.tick() {
+            let fired = self.cpu.bus.clint.timer_pending();
+            self.cpu.csr.set_pending(csr::IRQ_MTI, fired);
         }
+        if self.cpu.bus.attention {
+            if let Some(reason) = self.cpu.bus.test.exit.take() {
+                self.status = Status::Exited(reason);
+            }
+            self.update_interrupts();
+        }
+    }
+
+    /// Recompute the hardware-driven bits of `mip` from the devices.
+    fn update_interrupts(&mut self) {
+        let bus = &mut self.cpu.bus;
+        bus.attention = false;
+        let uart_line = bus.uart.irq_line();
+        bus.plic.set_level(bus::UART_IRQ, uart_line);
+        let csr = &mut self.cpu.csr;
+        csr.set_pending(csr::IRQ_MTI, bus.clint.timer_pending());
+        csr.set_pending(csr::IRQ_MSI, bus.clint.msip & 1 != 0);
+        csr.set_pending(csr::IRQ_MEI, bus.plic.interrupt(0));
+        csr.set_pending(csr::IRQ_SEI, bus.plic.interrupt(1));
     }
 
     /// Run up to `max_steps` instructions. Returns how many ran.
     ///
-    /// Stops early if the machine exits or the guest starts spinning on an
-    /// empty UART, so the host can sleep instead of burning CPU.
+    /// Stops early when the machine exits, or sets `idle` and stops when the
+    /// guest is sleeping in WFI or spinning on an empty UART. The host should
+    /// then wait (for input or real time to pass) and call `advance_time`.
     pub fn run(&mut self, max_steps: u64) -> u64 {
         let mut n = 0;
         while n < max_steps && self.status == Status::Running {
             self.step();
             n += 1;
+            if self.cpu.wfi {
+                self.idle = true;
+                break;
+            }
             if self.cpu.bus.uart.empty_polls >= IDLE_POLLS {
                 self.cpu.bus.uart.empty_polls = 0;
                 self.idle = true;
@@ -112,11 +140,97 @@ impl Machine {
         n
     }
 
+    /// Let `ticks` of 10 MHz timer time pass (used while the guest is idle).
+    pub fn advance_time(&mut self, ticks: u64) {
+        let clint = &mut self.cpu.bus.clint;
+        clint.mtime = clint.mtime.wrapping_add(ticks);
+        self.update_interrupts();
+    }
+
+    /// Timer ticks until the machine timer fires, if it's armed and enabled.
+    pub fn ticks_until_timer(&self) -> Option<u64> {
+        let clint = &self.cpu.bus.clint;
+        let enabled = self.cpu.csr.raw(csr::MIE) >> csr::IRQ_MTI & 1 == 1;
+        (enabled && clint.mtimecmp != u64::MAX).then(|| clint.mtimecmp.saturating_sub(clint.mtime))
+    }
+
+    pub fn has_pending_input(&self) -> bool {
+        self.cpu.bus.uart.has_input()
+    }
+
     pub fn push_input(&mut self, bytes: &[u8]) {
         self.cpu.bus.uart.push_input(bytes);
+        self.cpu.bus.attention = true;
+        self.update_interrupts();
     }
 
     pub fn take_output(&mut self) -> Vec<u8> {
         self.cpu.bus.uart.take_output()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bus::{CLINT_BASE, DRAM_BASE, PLIC_BASE, UART_BASE};
+
+    fn mip(m: &Machine) -> u64 {
+        m.cpu.csr.raw(csr::MIP)
+    }
+
+    #[test]
+    fn timer_raises_mtip_when_mtime_reaches_mtimecmp() {
+        let mut m = Machine::new(1 << 16);
+        m.cpu.bus.store(CLINT_BASE + 0x4000, 8, 100).unwrap(); // mtimecmp = 100
+        m.advance_time(99);
+        assert_eq!(mip(&m) >> csr::IRQ_MTI & 1, 0);
+        m.advance_time(1);
+        assert_eq!(mip(&m) >> csr::IRQ_MTI & 1, 1);
+        // Re-arming the timer lowers the line again.
+        m.cpu.bus.store(CLINT_BASE + 0x4000, 8, 1000).unwrap();
+        m.advance_time(0);
+        assert_eq!(mip(&m) >> csr::IRQ_MTI & 1, 0);
+    }
+
+    #[test]
+    fn uart_rx_reaches_meip_through_the_plic() {
+        let mut m = Machine::new(1 << 16);
+        let bus = &mut m.cpu.bus;
+        bus.store(UART_BASE + 1, 1, 1).unwrap(); // IER: RX interrupt
+        bus.store(PLIC_BASE + 4 * bus::UART_IRQ as u64, 4, 1).unwrap(); // priority
+        bus.store(PLIC_BASE + 0x2000, 4, 1 << bus::UART_IRQ).unwrap(); // enable, context 0
+        m.push_input(b"hi");
+        assert_eq!(mip(&m) >> csr::IRQ_MEI & 1, 1);
+
+        let claim = PLIC_BASE + 0x20_0004;
+        assert_eq!(m.cpu.bus.load(claim, 4).unwrap(), bus::UART_IRQ as u64);
+        m.advance_time(0);
+        assert_eq!(mip(&m) >> csr::IRQ_MEI & 1, 0, "in service");
+        m.cpu.bus.load(UART_BASE, 1).unwrap(); // read 'h', 'i' still waiting
+        m.cpu.bus.store(claim, 4, bus::UART_IRQ as u64).unwrap(); // complete
+        m.advance_time(0);
+        assert_eq!(mip(&m) >> csr::IRQ_MEI & 1, 1, "more data, so it fires again");
+    }
+
+    #[test]
+    fn wfi_sleeps_until_the_timer_fires() {
+        let mut m = Machine::new(1 << 16);
+        m.cpu.bus.store(DRAM_BASE, 4, 0x1050_0073).unwrap(); // wfi
+        m.cpu.bus.store(DRAM_BASE + 4, 4, 0x0010_0513).unwrap(); // li a0, 1
+        m.cpu.csr.write(csr::MIE, 1 << csr::IRQ_MTI); // enabled locally, MIE global off
+        m.cpu.bus.store(CLINT_BASE + 0x4000, 8, 1_000).unwrap();
+
+        m.run(100);
+        assert!(m.idle && m.cpu.wfi, "stalled in WFI");
+        assert_eq!(m.ticks_until_timer(), Some(1_000 - m.cpu.bus.clint.mtime));
+        m.idle = false;
+        m.run(100);
+        assert_eq!(m.cpu.regs[10], 0, "still asleep: no time passed");
+
+        m.idle = false;
+        m.advance_time(m.ticks_until_timer().unwrap());
+        m.run(1);
+        assert!(!m.cpu.wfi);
+        assert_eq!(m.cpu.regs[10], 1, "woke and continued after WFI");
     }
 }

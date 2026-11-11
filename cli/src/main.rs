@@ -3,6 +3,7 @@
 //!   riscv-emu <image.elf|image.bin> [--trace] [--max-steps N] [--mem MB] [--input TEXT]
 
 use riscv_emu_core::cpu::ABI_NAMES;
+use riscv_emu_core::devices::clint::TIMEBASE_HZ;
 use riscv_emu_core::{ExitReason, Machine, Status};
 use std::io::{Read, Write};
 use std::sync::mpsc;
@@ -88,6 +89,11 @@ fn main() {
     let mut stdout = std::io::stdout();
     let start = Instant::now();
     let mut executed: u64 = 0;
+    let scripted = args.input.is_some();
+    // Scripted runs stop once input is used up and the guest has been quiet
+    // for this much guest time (it may have background tasks that never end).
+    const QUIET_TICKS: u64 = 2 * TIMEBASE_HZ;
+    let mut last_activity = 0u64;
 
     while m.status == Status::Running && executed < args.max_steps {
         if args.trace {
@@ -99,22 +105,38 @@ fn main() {
             executed += m.run((args.max_steps - executed).min(1_000_000));
         }
 
+        let now = m.cpu.bus.clint.mtime;
         let out = m.take_output();
         if !out.is_empty() {
             stdout.write_all(&out).ok();
             stdout.flush().ok();
         }
+        if !out.is_empty() || m.has_pending_input() {
+            last_activity = now;
+        }
 
-        if m.idle {
-            m.idle = false;
-            if args.input.is_some() {
-                // Scripted input is exhausted and the guest wants more: stop.
-                eprintln!("\n[riscv-emu] guest is waiting for input; scripted input exhausted");
+        if scripted {
+            if m.idle {
+                m.idle = false;
+                // Nobody is waiting on real time here: skip straight to the next timer.
+                match m.ticks_until_timer() {
+                    Some(t) if m.cpu.wfi => m.advance_time(t.max(1)),
+                    _ if !m.has_pending_input() => last_activity = 0, // stuck waiting for input
+                    _ => {}
+                }
+            }
+            if !m.has_pending_input() && now.saturating_sub(last_activity) > QUIET_TICKS {
+                eprintln!("\n[riscv-emu] scripted input used up and the guest went quiet; stopping");
                 break;
             }
+        } else if m.idle {
+            // Sleep until input arrives or 10 ms pass, then let that real time pass for the guest.
+            m.idle = false;
+            let slept = Instant::now();
             if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(10)) {
                 m.push_input(&bytes);
             }
+            m.advance_time(slept.elapsed().as_nanos() as u64 * TIMEBASE_HZ / 1_000_000_000);
         } else {
             while let Ok(bytes) = rx.try_recv() {
                 m.push_input(&bytes);

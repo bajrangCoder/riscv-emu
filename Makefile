@@ -1,11 +1,13 @@
-GUEST_ELF := guest/hello/target/riscv64gc-unknown-none-elf/release/hello
+GUEST_ELF  := guest/hello/target/riscv64gc-unknown-none-elf/release/hello
+KERNEL_ELF := guest/kernel/target/riscv64gc-unknown-none-elf/release/kernel
 EMU       := target/release/riscv-emu
 
-.PHONY: guest cli run trace qemu test riscv-tests wasm web-assets dev build clean
+.PHONY: guest cli run kernel trace qemu qemu-kernel test riscv-tests wasm web-assets dev build clean
 
-## Build the bare-metal guest program
+## Build the guest programs (bare-metal hello + the mini kernel)
 guest:
 	cd guest/hello && cargo build --release
+	cd guest/kernel && cargo build --release
 
 ## Build the native emulator
 cli:
@@ -15,6 +17,10 @@ cli:
 run: guest cli
 	$(EMU) $(GUEST_ELF)
 
+## Boot the preemptive mini kernel in the native emulator
+kernel: guest cli
+	$(EMU) $(KERNEL_ELF)
+
 ## Trace the first 200 instructions
 trace: guest cli
 	$(EMU) $(GUEST_ELF) --trace --max-steps 200
@@ -22,6 +28,10 @@ trace: guest cli
 ## Run the same guest on QEMU for comparison (Ctrl-A X to quit)
 qemu: guest
 	qemu-system-riscv64 -machine virt -bios none -nographic -kernel $(GUEST_ELF)
+
+## Same kernel on QEMU
+qemu-kernel: guest
+	qemu-system-riscv64 -machine virt -bios none -nographic -kernel $(KERNEL_ELF)
 
 ## Unit tests
 test:
@@ -40,6 +50,7 @@ wasm:
 web-assets: wasm guest
 	mkdir -p web/public
 	cp $(GUEST_ELF) web/public/hello.elf
+	cp $(KERNEL_ELF) web/public/kernel.elf
 
 ## Start the web app (http://localhost:5173)
 dev: web-assets
@@ -52,4 +63,5 @@ build: web-assets
 clean:
 	cargo clean
 	cd guest/hello && cargo clean
-	rm -rf web/src/pkg web/dist web/public/hello.elf
+	cd guest/kernel && cargo clean
+	rm -rf web/src/pkg web/dist web/public/*.elf

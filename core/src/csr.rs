@@ -171,6 +171,7 @@ impl Csr {
 
     pub fn read(&self, addr: u16) -> u64 {
         match addr {
+            // TIME is served by the CPU from the CLINT; this is only a fallback.
             CYCLE | TIME | INSTRET | MCYCLE | MINSTRET => self.instret,
             MSTATUS => self.raw(MSTATUS) | MSTATUS_XLEN,
             SSTATUS => (self.raw(MSTATUS) & Self::sstatus_mask()) | (MSTATUS_XLEN & SSTATUS_UXL),

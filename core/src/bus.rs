@@ -1,21 +1,34 @@
+use crate::devices::clint::Clint;
+use crate::devices::plic::Plic;
 use crate::devices::test_finisher::TestFinisher;
 use crate::devices::uart::Uart;
 use crate::trap::Exception;
 
 pub const TEST_BASE: u64 = 0x0010_0000;
 pub const TEST_SIZE: u64 = 0x1000;
+pub const CLINT_BASE: u64 = 0x0200_0000;
+pub const CLINT_SIZE: u64 = 0x1_0000;
+pub const PLIC_BASE: u64 = 0x0c00_0000;
+pub const PLIC_SIZE: u64 = 0x400_0000;
 pub const UART_BASE: u64 = 0x1000_0000;
 pub const UART_SIZE: u64 = 0x100;
 pub const DRAM_BASE: u64 = 0x8000_0000;
+
+/// PLIC source number of the UART (QEMU virt).
+pub const UART_IRQ: usize = 10;
 
 /// The system bus: routes physical addresses to DRAM or a device.
 pub struct Bus {
     pub dram: Vec<u8>,
     pub uart: Uart,
+    pub clint: Clint,
+    pub plic: Plic,
     pub test: TestFinisher,
     /// Address of the HTIF `tohost` word (0 = none). riscv-tests report
     /// their result by storing to it: 1 = pass, (n << 1) | 1 = test n failed.
     pub tohost: u64,
+    /// A device register was touched (interrupt lines or exit status may have changed).
+    pub attention: bool,
 }
 
 impl Bus {
@@ -23,8 +36,11 @@ impl Bus {
         Bus {
             dram: vec![0; dram_size],
             uart: Uart::new(),
+            clint: Clint::default(),
+            plic: Plic::default(),
             test: TestFinisher::default(),
             tohost: 0,
+            attention: false,
         }
     }
 
@@ -51,8 +67,21 @@ impl Bus {
                 _ => u64::from_le_bytes(m[o..o + 8].try_into().unwrap()),
             });
         }
+        self.load_mmio(addr, size)
+    }
+
+    #[cold]
+    fn load_mmio(&mut self, addr: u64, size: u8) -> Result<u64, Exception> {
         if (UART_BASE..UART_BASE + UART_SIZE).contains(&addr) {
+            self.attention = true;
             return Ok(self.uart.read(addr - UART_BASE) as u64);
+        }
+        if (CLINT_BASE..CLINT_BASE + CLINT_SIZE).contains(&addr) {
+            return Ok(self.clint.read(addr - CLINT_BASE, size));
+        }
+        if (PLIC_BASE..PLIC_BASE + PLIC_SIZE).contains(&addr) {
+            self.attention = true; // a claim changes what is pending
+            return Ok(self.plic.read(addr - PLIC_BASE) as u64);
         }
         if (TEST_BASE..TEST_BASE + TEST_SIZE).contains(&addr) {
             return Ok(0);
@@ -67,14 +96,32 @@ impl Bus {
             self.dram[o..o + size as usize].copy_from_slice(&bytes[..size as usize]);
             if addr == self.tohost && value != 0 {
                 self.test.htif_exit(value);
+                self.attention = true;
             }
             return Ok(());
         }
+        self.store_mmio(addr, size, value)
+    }
+
+    #[cold]
+    fn store_mmio(&mut self, addr: u64, size: u8, value: u64) -> Result<(), Exception> {
         if (UART_BASE..UART_BASE + UART_SIZE).contains(&addr) {
+            self.attention = true;
             self.uart.write(addr - UART_BASE, value as u8);
             return Ok(());
         }
+        if (CLINT_BASE..CLINT_BASE + CLINT_SIZE).contains(&addr) {
+            self.attention = true;
+            self.clint.write(addr - CLINT_BASE, size, value);
+            return Ok(());
+        }
+        if (PLIC_BASE..PLIC_BASE + PLIC_SIZE).contains(&addr) {
+            self.attention = true;
+            self.plic.write(addr - PLIC_BASE, value as u32);
+            return Ok(());
+        }
         if (TEST_BASE..TEST_BASE + TEST_SIZE).contains(&addr) {
+            self.attention = true;
             self.test.write(addr - TEST_BASE, value);
             return Ok(());
         }

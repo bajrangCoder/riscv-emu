@@ -84,9 +84,19 @@ function finishIfExited(): boolean {
   return true;
 }
 
+/** When the guest went idle (WFI or polling an empty UART), for real-time catch-up. */
+let idleSince: number | null = null;
+
 function tick() {
   scheduled = false;
   if (!emu || !running) return;
+
+  // While the guest slept, real time passed: let its 10 MHz timer catch up so
+  // sleep() and timer interrupts happen on wall-clock time.
+  if (idleSince !== null) {
+    emu.advance_time((performance.now() - idleSince) * 10_000);
+    idleSince = null;
+  }
 
   idle = false;
   const start = performance.now();
@@ -97,6 +107,7 @@ function tick() {
       if (emu.status() !== 0) break;
       if (emu.idle()) {
         idle = true;
+        idleSince = performance.now();
         break;
       }
     }
@@ -138,6 +149,7 @@ self.onmessage = async (e: MessageEvent<ToWorker>) => {
       running = true;
       idle = false;
       mips = busyMs = busyInstret = uptimeMs = 0;
+      idleSince = null;
       post({ type: 'ready' });
       sendStats(true);
       schedule(false);
@@ -152,6 +164,7 @@ self.onmessage = async (e: MessageEvent<ToWorker>) => {
     case 'pause':
       running = false;
       idle = false;
+      idleSince = null; // paused time doesn't count as guest time
       sendStats(true);
       break;
     case 'resume':

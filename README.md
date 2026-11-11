@@ -5,25 +5,63 @@ browser via WebAssembly, plus bare-metal guest programs (and, eventually, an OS)
 that boot on it.
 
 ```
-core/    emulator core: CPU (RV64IMAC + Zicsr), bus, UART, ELF loader
-cli/     native runner, the fast way to develop and debug
-wasm/    wasm-bindgen wrapper around core
-web/     Vite + TypeScript UI, rioterm terminal, emulator in a Web Worker
-guest/   programs that run *inside* the emulator (riscv64gc-unknown-none-elf)
+core/           emulator core: CPU (RV64IMAC, M/S/U), bus, CLINT, PLIC, UART, ELF loader
+cli/            native runner and the riscv-tests runner
+wasm/           wasm-bindgen wrapper around core
+web/            Vite + TypeScript UI, rioterm terminal, emulator in a Web Worker
+guest/hello/    bare-metal shell (polling UART, no interrupts)
+guest/kernel/   preemptive mini kernel: U-mode tasks, syscalls, timer + PLIC interrupts
 ```
 
 The memory map copies QEMU's `virt` machine, so every guest also runs on
 `qemu-system-riscv64`. Use that to check behaviour when something looks off.
 
+| Address       | Device                                           |
+|---------------|--------------------------------------------------|
+| `0x0010_0000` | SiFive test finisher (power off / exit code)     |
+| `0x0200_0000` | CLINT: `mtime` (10 MHz), `mtimecmp`, `msip`      |
+| `0x0c00_0000` | PLIC: 2 contexts (M → MEIP, S → SEIP)             |
+| `0x1000_0000` | NS16550A UART, PLIC source 10                    |
+| `0x8000_0000` | DRAM                                             |
+
 ## Quick start
 
 ```bash
 rustup target add riscv64gc-unknown-none-elf wasm32-unknown-unknown
-make run     # native: boots the guest shell in your terminal
-make dev     # browser: http://localhost:5173
-make qemu    # same guest on QEMU (Ctrl-A X to quit)
-make test    # unit tests
+make kernel        # native: boot the mini kernel in your terminal
+make run           # native: the bare-metal hello shell
+make dev           # browser: http://localhost:5173 (pick a guest in the terminal header)
+make qemu-kernel   # same kernel on QEMU (Ctrl-A X to quit)
+make test          # unit tests
 ```
+
+## The mini kernel
+
+[guest/kernel](guest/kernel/src) is about 850 lines of Rust plus a 50-line
+trap entry in assembly:
+
+- The kernel runs in M-mode and tasks run in U-mode (the idle task runs in
+  M-mode because `wfi` is illegal in U-mode). One trap path saves every
+  register into the current task's frame through `mscratch`, and Rust decides
+  which frame to resume.
+- **Preemption:** a 10 ms CLINT time slice with round-robin scheduling. Two
+  `counter` tasks spin forever and never yield, yet the shell stays responsive.
+- **Interrupt-driven input:** UART RX goes to the PLIC, then MEIP, then the
+  kernel, and the kernel hands the CPU straight to the task blocked in `read()`.
+- **Tickless idle:** when only sleepers remain, the timer is set to the next
+  wake-up instead of every 10 ms, so the emulator can sleep.
+- **System calls** via `ecall`: `read`, `write`, `sleep`, `yield`, `exit`,
+  `kill`, `spawn`, `task_info`, `poweroff`.
+- **Protection:** `spawn crasher` runs a task that reads `mstatus` from U-mode,
+  and the kernel kills it with an illegal-instruction trap.
+
+Shell commands: `ps`, `top`, `spawn counter|clock|primes|crasher`, `kill`, `sleep`, `uptime`.
+
+**Time model:** while the guest runs, `mtime` advances one tick per 10
+instructions (10 MHz, about real time at 100 MIPS). While it sleeps in `wfi`
+the host lets wall-clock time pass, so `sleep 1000` takes about one second in
+the browser and in the CLI. Scripted CLI runs (`--input`) skip idle time
+instead, so they finish fast.
 
 Scripted input for quick checks:
 
@@ -70,8 +108,9 @@ M, S and U modes are implemented ([core/src/cpu.rs](core/src/cpu.rs), [core/src/
   and the hart is in S or U, in which case they go to `stvec`. Vectored mode
   is supported for interrupts.
 - **Interrupts** are checked before every instruction, in the spec's priority
-  order (MEI > MSI > MTI > SEI > SSI > STI). Software can raise the S-level
-  pending bits today; the CLINT timer and PLIC drive the M-level ones in milestone 4.
+  order (MEI > MSI > MTI > SEI > SSI > STI). The CLINT drives MTIP and MSIP,
+  and the PLIC drives MEIP and SEIP. `wfi` stalls the hart until something is
+  pending, and the host sleeps meanwhile.
 - **`sstatus`, `sie` and `sip`** are masked views of `mstatus`, `mie` and `mip`, not separate registers.
 - **Privilege checks:** CSR address bits enforce the minimum mode and
   read-only ranges. Counters are gated by `mcounteren`/`scounteren`, and
@@ -87,7 +126,7 @@ M, S and U modes are implemented ([core/src/cpu.rs](core/src/cpu.rs), [core/src/
 | 1 | RV64I + M + A + C, UART, test finisher, ELF loading, bare-metal Rust guest | ✅ |
 | 2 | Official `riscv-tests` (rv64ui/um/ua/uc/mi): CSR privilege checks, WARL `mstatus`, U-mode | ✅ |
 | 3 | S-mode, trap delegation (`medeleg`/`mideleg`), `sret`, interrupt delivery, `rv64si` tests | ✅ |
-| 4 | CLINT timer + PLIC, UART interrupts, preemptive scheduling in a guest kernel | ⬜ |
+| 4 | CLINT timer + PLIC, UART interrupts, real WFI, preemptive mini kernel guest | ✅ |
 | 5 | Sv39 MMU + TLB | ⬜ |
 | 6 | virtio-blk → boot **xv6-riscv** | ⬜ |
 | 7 | F/D floating point, device tree, OpenSBI → boot **Linux** | ⬜ |

@@ -46,7 +46,7 @@ const ui = {
   step: $<HTMLButtonElement>('btn-step'),
   reset: $<HTMLButtonElement>('btn-reset'),
   file: $<HTMLInputElement>('file'),
-  imageName: $('image-name'),
+  guest: $<HTMLSelectElement>('guest'),
 };
 
 // ---- machine state ----------------------------------------------------------
@@ -214,12 +214,9 @@ worker.onmessage = (e: MessageEvent<FromWorker>) => {
 };
 
 let image: ArrayBuffer | null = null;
-let imageName = 'hello.elf';
 
-function boot(img: ArrayBuffer, name: string) {
+function boot(img: ArrayBuffer) {
   image = img;
-  imageName = name;
-  ui.imageName.textContent = name;
   prevRegs = [];
   history.fill(0);
   setState('booting');
@@ -239,16 +236,48 @@ ui.run.onclick = () => {
   focus();
 };
 ui.step.onclick = () => send({ type: 'step' });
-ui.reset.onclick = () => image && boot(image, imageName);
+ui.reset.onclick = () => image && boot(image);
+
+// ---- guest picker -------------------------------------------------------------
+
+const GUEST_KEY = 'riscv-emu.guest';
+
+async function bootBundled(name: string) {
+  try {
+    localStorage.setItem(GUEST_KEY, name);
+  } catch {
+    /* storage may be unavailable; the choice just won't be remembered */
+  }
+  const res = await fetch(`/${name}`);
+  if (res.ok) boot(await res.arrayBuffer());
+  else note(31, `${name} not found. Run \`make web-assets\` first.`);
+}
+
+ui.guest.onchange = () => {
+  ui.guest.querySelector('option[data-custom]')?.remove();
+  bootBundled(ui.guest.value);
+};
+
 ui.file.onchange = async () => {
   const file = ui.file.files?.[0];
-  if (file) boot(await file.arrayBuffer(), file.name);
   ui.file.value = '';
+  if (!file) return;
+  ui.guest.querySelector('option[data-custom]')?.remove();
+  const opt = new Option(`${file.name} · your ELF`, '', true, true);
+  opt.dataset.custom = '';
+  ui.guest.add(opt);
+  boot(await file.arrayBuffer());
 };
 
 addEventListener('resize', drawSpark);
 drawSpark();
 
-const res = await fetch('/hello.elf');
-if (res.ok) boot(await res.arrayBuffer(), 'hello.elf');
-else note(31, 'hello.elf not found. Run `make web-assets` first.');
+let initial = 'kernel.elf';
+try {
+  initial = localStorage.getItem(GUEST_KEY) ?? initial;
+} catch {
+  /* ignore */
+}
+if (![...ui.guest.options].some((o) => o.value === initial)) initial = 'kernel.elf';
+ui.guest.value = initial;
+bootBundled(initial);
