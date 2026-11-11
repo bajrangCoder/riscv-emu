@@ -149,6 +149,15 @@ fn main() {
         "\n[riscv-emu] {executed} instructions in {secs:.3}s ({:.1} MIPS)",
         executed as f64 / secs.max(1e-9) / 1e6
     );
+    let tlb = &m.cpu.tlb;
+    if tlb.misses > 0 {
+        eprintln!(
+            "[riscv-emu] Sv39: {} TLB hits, {} page-table walks ({:.2}% hit rate)",
+            tlb.hits,
+            tlb.misses,
+            100.0 * tlb.hits as f64 / (tlb.hits + tlb.misses) as f64
+        );
+    }
 
     let code = match &m.status {
         Status::Running => {

@@ -1,6 +1,7 @@
 use crate::bus::{Bus, DRAM_BASE};
 use crate::csr::{self, Csr};
-use crate::decode::{expand_compressed, imm_b, imm_i, imm_j, imm_s, imm_u};
+use crate::decode::{compressed_table, imm_b, imm_i, imm_j, imm_s, imm_u};
+use crate::mmu::{Access, Tlb};
 use crate::trap::Exception;
 
 pub const ABI_NAMES: [&str; 32] = [
@@ -29,6 +30,13 @@ pub struct Cpu {
     next_pc: u64,
     /// Stalled in WFI until an interrupt becomes pending (in mip & mie).
     pub wfi: bool,
+    pub tlb: Tlb,
+    /// Cached "is Sv39 translation on" for fetches and for loads/stores.
+    /// Recomputed by `update_paging` whenever satp, mstatus or the mode changes.
+    pub(crate) xlate_fetch: bool,
+    pub(crate) xlate_data: bool,
+    /// Pre-expanded compressed instructions (see `decode::compressed_table`).
+    rvc: &'static [u32; 65536],
 }
 
 impl Cpu {
@@ -42,13 +50,19 @@ impl Cpu {
             reservation: None,
             next_pc: DRAM_BASE,
             wfi: false,
+            tlb: Tlb::default(),
+            xlate_fetch: false,
+            xlate_data: false,
+            rvc: compressed_table(),
         }
     }
 
     #[inline(always)]
     fn fetch16(&mut self, addr: u64) -> Result<u32, Exception> {
+        // Instructions are 2-byte aligned, so a halfword never straddles a page.
+        let pa = self.translate(addr, Access::Fetch)?;
         self.bus
-            .load(addr, 2)
+            .load(pa, 2)
             .map(|v| v as u32)
             .map_err(|_| Exception::InstructionAccessFault(addr))
     }
@@ -56,13 +70,33 @@ impl Cpu {
     /// Fetch the instruction at `pc`. Returns (32-bit form, length in bytes).
     #[inline(always)]
     fn fetch(&mut self) -> Result<(u32, u64), Exception> {
+        // Fast path: one translation and one 4-byte read when the word can't
+        // cross a page (DRAM is page-aligned, so it can't run off the end).
+        if self.pc & 0xfff <= 0xffc {
+            let pa = self.translate(self.pc, Access::Fetch)?;
+            if let Ok(word) = self.bus.load(pa, 4) {
+                let word = word as u32;
+                return if word & 3 != 3 {
+                    self.expand(word & 0xffff).map(|inst| (inst, 2))
+                } else {
+                    Ok((word, 4))
+                };
+            }
+        }
         let lo = self.fetch16(self.pc)?;
         if lo & 3 != 3 {
-            let inst = expand_compressed(lo as u16).ok_or(Exception::IllegalInstruction(lo as u64))?;
-            Ok((inst, 2))
+            self.expand(lo).map(|inst| (inst, 2))
         } else {
             let hi = self.fetch16(self.pc.wrapping_add(2))?;
             Ok((lo | hi << 16, 4))
+        }
+    }
+
+    #[inline(always)]
+    fn expand(&self, half: u32) -> Result<u32, Exception> {
+        match self.rvc[half as usize] {
+            0 => Err(Exception::IllegalInstruction(half as u64)),
+            inst => Ok(inst),
         }
     }
 
@@ -172,6 +206,7 @@ impl Cpu {
         };
         self.csr.set_raw(csr::MSTATUS, ms);
         self.mode = if to_s { MODE_SUPERVISOR } else { MODE_MACHINE };
+        self.update_paging();
 
         // Vectored mode (tvec[0] = 1) only applies to interrupts.
         let base = tvec & !3;
@@ -226,13 +261,13 @@ impl Cpu {
             0x03 => {
                 let addr = a.wrapping_add(imm_i(inst));
                 self.regs[rd] = match f3 {
-                    0 => self.bus.load(addr, 1)? as i8 as i64 as u64,
-                    1 => self.bus.load(addr, 2)? as i16 as i64 as u64,
-                    2 => self.bus.load(addr, 4)? as i32 as i64 as u64,
-                    3 => self.bus.load(addr, 8)?,
-                    4 => self.bus.load(addr, 1)?,
-                    5 => self.bus.load(addr, 2)?,
-                    6 => self.bus.load(addr, 4)?,
+                    0 => self.read(addr, 1)? as i8 as i64 as u64,
+                    1 => self.read(addr, 2)? as i16 as i64 as u64,
+                    2 => self.read(addr, 4)? as i32 as i64 as u64,
+                    3 => self.read(addr, 8)?,
+                    4 => self.read(addr, 1)?,
+                    5 => self.read(addr, 2)?,
+                    6 => self.read(addr, 4)?,
                     _ => return Err(illegal),
                 };
             }
@@ -246,7 +281,7 @@ impl Cpu {
                     3 => 8,
                     _ => return Err(illegal),
                 };
-                self.bus.store(addr, size, b)?;
+                self.write(addr, size, b)?;
             }
             // OP-IMM
             0x13 => {
@@ -363,11 +398,16 @@ impl Cpu {
             });
         }
         let widen = |v: u64| if size == 4 { sext32(v as u32) } else { v };
+        // Aligned, so it can't straddle a page: translate once. AMOs and SC
+        // need write permission and report store faults; LR is a load.
+        let access = if is_lr { Access::Load } else { Access::Store };
+        let va = addr;
+        let addr = self.translate(va, access)?;
 
         match f5 {
             0x02 => {
                 // LR
-                let v = self.bus.load(addr, size)?;
+                let v = self.bus.load(addr, size).map_err(|_| access.access_fault(va))?;
                 self.reservation = Some(addr);
                 self.regs[rd] = widen(v);
                 return Ok(());
@@ -376,7 +416,7 @@ impl Cpu {
                 // SC
                 let ok = self.reservation == Some(addr);
                 if ok {
-                    self.bus.store(addr, size, src)?;
+                    self.bus.store(addr, size, src).map_err(|_| access.access_fault(va))?;
                 }
                 self.reservation = None;
                 self.regs[rd] = (!ok) as u64;
@@ -388,7 +428,7 @@ impl Cpu {
         let old = widen(
             self.bus
                 .load(addr, size)
-                .map_err(|_| Exception::StoreAccessFault(addr))?,
+                .map_err(|_| access.access_fault(va))?,
         );
         let s = widen(src);
         let new = match f5 {
@@ -403,7 +443,7 @@ impl Cpu {
             0x1c => old.max(s),                               // AMOMAXU
             _ => return Err(Exception::IllegalInstruction(inst as u64)),
         };
-        self.bus.store(addr, size, new)?;
+        self.bus.store(addr, size, new).map_err(|_| access.access_fault(va))?;
         self.regs[rd] = old;
         Ok(())
     }
@@ -463,6 +503,7 @@ impl Cpu {
                     }
                     self.csr.set_raw(csr::MSTATUS, ms);
                     self.mode = mpp as u8;
+                    self.update_paging();
                     self.next_pc = self.csr.raw(csr::MEPC);
                 }
                 0x1020_0073 => {
@@ -478,6 +519,7 @@ impl Cpu {
                         | csr::MSTATUS_SPIE;
                     self.csr.set_raw(csr::MSTATUS, ms);
                     self.mode = spp as u8;
+                    self.update_paging();
                     self.next_pc = self.csr.raw(csr::SEPC);
                 }
                 0x1050_0073 => {
@@ -493,13 +535,14 @@ impl Cpu {
                     }
                 }
                 _ if inst >> 25 == 0x09 && (inst >> 7) & 0x1f == 0 => {
-                    // SFENCE.VMA: no TLB yet, but the privilege rules still apply.
+                    // SFENCE.VMA (we flush the whole TLB regardless of address/ASID).
                     if self.mode == MODE_USER
                         || !csr::VM_SUPPORTED
                         || (self.mode == MODE_SUPERVISOR && self.status() & csr::MSTATUS_TVM != 0)
                     {
                         return Err(illegal);
                     }
+                    self.tlb.flush();
                 }
                 _ => return Err(illegal),
             }
@@ -524,6 +567,12 @@ impl Cpu {
         };
         if let Some(v) = new {
             self.csr.write(addr, v);
+            if addr == csr::SATP {
+                self.tlb.flush(); // new address space (we don't track ASIDs)
+            }
+            if matches!(addr, csr::SATP | csr::MSTATUS | csr::SSTATUS) {
+                self.update_paging();
+            }
         }
         self.regs[rd] = old;
         Ok(())

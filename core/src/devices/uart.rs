@@ -130,6 +130,11 @@ impl Uart {
         self.empty_polls = 0;
     }
 
+    /// Console output that didn't come through the UART registers (HTIF).
+    pub fn host_write(&mut self, bytes: &[u8]) {
+        self.output.extend_from_slice(bytes);
+    }
+
     pub fn take_output(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.output)
     }

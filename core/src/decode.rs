@@ -253,6 +253,21 @@ pub fn expand_compressed(c: u16) -> Option<u32> {
     Some(inst)
 }
 
+/// Every 16-bit encoding expanded once (0 = illegal; no valid expansion is 0).
+/// Decoding a compressed instruction is then a single table load.
+pub fn compressed_table() -> &'static [u32; 65536] {
+    static TABLE: std::sync::OnceLock<Box<[u32; 65536]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = Box::new([0u32; 65536]);
+        for (c, slot) in t.iter_mut().enumerate() {
+            if c & 3 != 3 {
+                *slot = expand_compressed(c as u16).unwrap_or(0);
+            }
+        }
+        t
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +285,14 @@ mod tests {
     fn expands_li_and_mv() {
         assert_eq!(expand_compressed(0x4505), Some(0x0010_0513)); // li a0,1
         assert_eq!(expand_compressed(0x8522), Some(0x0080_0533)); // mv a0,s0
+    }
+
+    #[test]
+    fn table_matches_expander() {
+        let t = compressed_table();
+        for c in [0x1141u16, 0xe406, 0x60a2, 0x8082, 0x4505, 0x8522, 0x0000] {
+            assert_eq!(t[c as usize], expand_compressed(c).unwrap_or(0));
+        }
     }
 
     #[test]

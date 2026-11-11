@@ -35,6 +35,7 @@ macro_rules! uprintln {
 mod dev;
 mod sched;
 mod user;
+mod vm;
 
 global_asm!(include_str!("entry.S"));
 
@@ -60,9 +61,10 @@ extern "C" fn kmain() -> ! {
         asm!("csrw medeleg, zero", "csrw mideleg, zero");
     }
 
+    vm::check_image_fits();
     dev::uart_init();
     dev::plic_init();
-    kprintln!("\x1b[1;36m[kernel]\x1b[0m uart + plic ready, 10 ms time slice");
+    kprintln!("\x1b[1;36m[kernel]\x1b[0m uart + plic ready, 10 ms time slice, Sv39 address space per task");
 
     sched::boot()
 }

@@ -27,6 +27,10 @@ pub struct Bus {
     /// Address of the HTIF `tohost` word (0 = none). riscv-tests report
     /// their result by storing to it: 1 = pass, (n << 1) | 1 = test n failed.
     pub tohost: u64,
+    /// Address of the HTIF `fromhost` word (0 = none), for replies.
+    pub fromhost: u64,
+    /// A non-zero value the guest stored to `tohost`, waiting to be served.
+    pub htif_request: Option<u64>,
     /// A device register was touched (interrupt lines or exit status may have changed).
     pub attention: bool,
 }
@@ -40,6 +44,8 @@ impl Bus {
             plic: Plic::default(),
             test: TestFinisher::default(),
             tohost: 0,
+            fromhost: 0,
+            htif_request: None,
             attention: false,
         }
     }
@@ -95,7 +101,7 @@ impl Bus {
             let bytes = value.to_le_bytes();
             self.dram[o..o + size as usize].copy_from_slice(&bytes[..size as usize]);
             if addr == self.tohost && value != 0 {
-                self.test.htif_exit(value);
+                self.htif_request = Some(value);
                 self.attention = true;
             }
             return Ok(());

@@ -2,6 +2,7 @@
 
 use crate::dev;
 use crate::user;
+use crate::vm;
 use core::arch::asm;
 use core::ptr::addr_of_mut;
 
@@ -65,6 +66,8 @@ struct Task {
     wake_at: u64,
     /// Timer ticks spent running.
     cpu_ticks: u64,
+    /// This task's address space (Sv39 root page table).
+    satp: u64,
 }
 
 const EMPTY: Task = Task {
@@ -74,6 +77,7 @@ const EMPTY: Task = Task {
     machine_mode: false,
     wake_at: 0,
     cpu_ticks: 0,
+    satp: 0,
 };
 
 /// What `ps` shows. Filled in by SYS_TASK_INFO.
@@ -119,9 +123,11 @@ struct Kernel {
     dispatched_at: u64,
     rx: Rx,
     context_switches: u64,
+    active_satp: u64,
 }
 
-#[repr(C, align(16))]
+/// Page-aligned so each task's page table can map exactly its own stack.
+#[repr(C, align(4096))]
 struct Stack([u8; STACK_SIZE]);
 
 static mut KERNEL: Kernel = Kernel {
@@ -132,6 +138,7 @@ static mut KERNEL: Kernel = Kernel {
     dispatched_at: 0,
     rx: Rx { buf: [0; 256], head: 0, len: 0 },
     context_switches: 0,
+    active_satp: 0,
 };
 static mut STACKS: [Stack; MAX_TASKS] = [const { Stack([0; STACK_SIZE]) }; MAX_TASKS];
 
@@ -147,14 +154,21 @@ extern "C" {
 
 // ---- task management ------------------------------------------------------------
 
+/// [start, end) of task `pid`'s stack.
+pub fn stack_range(pid: usize) -> (usize, usize) {
+    let lo = unsafe { addr_of_mut!(STACKS[pid]) as usize };
+    (lo, lo + STACK_SIZE)
+}
+
 pub fn spawn(name: &'static str, entry: extern "C" fn() -> !, machine_mode: bool) -> Option<usize> {
     let k = k();
     let pid = k.tasks.iter().position(|t| matches!(t.state, State::Free | State::Exited))?;
-    let stack_top = unsafe { addr_of_mut!(STACKS[pid]) as usize + STACK_SIZE };
+    let stack = stack_range(pid);
     let mut frame = Frame { regs: [0; 32], pc: entry as usize as u64 };
-    frame.regs[2] = stack_top as u64; // sp
+    frame.regs[2] = stack.1 as u64; // sp
     frame.regs[10] = pid as u64; // a0
-    k.tasks[pid] = Task { name, frame, state: State::Ready, machine_mode, wake_at: 0, cpu_ticks: 0 };
+    let satp = if machine_mode { 0 } else { vm::build_address_space(pid, stack) };
+    k.tasks[pid] = Task { name, frame, state: State::Ready, machine_mode, wake_at: 0, cpu_ticks: 0, satp };
     user::reset_counter(pid);
     Some(pid)
 }
@@ -223,6 +237,12 @@ fn dispatch(now: u64) -> *mut Frame {
     unsafe {
         asm!("csrc mstatus, {}", in(reg) 3u64 << 11);
         asm!("csrs mstatus, {}", in(reg) mpp | 1 << 7);
+    }
+    // Switch address spaces. M-mode (idle, kernel) ignores satp.
+    let t = &k.tasks[k.current];
+    if !t.machine_mode && t.satp != k.active_satp {
+        k.active_satp = t.satp;
+        unsafe { asm!("csrw satp, {}", "sfence.vma", in(reg) t.satp) };
     }
     k.dispatched_at = now;
     &mut k.tasks[k.current].frame
@@ -318,11 +338,23 @@ fn cause_name(code: u64) -> &'static str {
         5 => "load access fault",
         6 => "misaligned store",
         7 => "store access fault",
+        12 => "instruction page fault",
+        13 => "load page fault",
+        15 => "store page fault",
         _ => "exception",
     }
 }
 
 // ---- system calls -----------------------------------------------------------------
+
+/// The user buffer a syscall writes to: read(a0, a1) or task_info(_, a1).
+fn a0_or_a1(num: u64, a0: u64, a1: u64) -> usize {
+    if num == SYS_READ { a0 as usize } else { a1 as usize }
+}
+
+fn buf_len(num: u64, a1: u64) -> usize {
+    if num == SYS_READ { a1 as usize } else { core::mem::size_of::<TaskInfo>() }
+}
 
 fn syscall(now: u64) {
     let k = k();
@@ -331,6 +363,10 @@ fn syscall(now: u64) {
     let (num, a0, a1) = (f.regs[17], f.regs[10], f.regs[11]);
 
     let ret: Option<u64> = match num {
+        SYS_WRITE if !vm::user_can_read(stack_range(caller), a0 as usize, a1 as usize) => Some(ERR),
+        SYS_READ | SYS_TASK_INFO if !vm::user_can_write(stack_range(caller), a0_or_a1(num, a0, a1), buf_len(num, a1)) => {
+            Some(ERR)
+        }
         SYS_WRITE => {
             let bytes = unsafe { core::slice::from_raw_parts(a0 as *const u8, a1 as usize) };
             bytes.iter().copied().for_each(dev::putc);

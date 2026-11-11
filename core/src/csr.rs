@@ -77,10 +77,10 @@ const ALL_INTERRUPTS: u64 = S_INTERRUPTS | (1 << IRQ_MSI) | (1 << IRQ_MTI) | (1 
 /// Exceptions S-mode may handle: everything except ecall-from-M (11) and reserved codes.
 const DELEGABLE_EXCEPTIONS: u64 = 0xb3ff;
 
-/// Flip to true once the Sv39 MMU exists (milestone 5). Until then satp is
-/// Bare-only, SFENCE.VMA is illegal, and SUM/MXR/TVM read as zero, which is
-/// what the spec requires of an S-mode without virtual memory.
-pub const VM_SUPPORTED: bool = false;
+/// Sv39 virtual memory is implemented (see mmu.rs). With this false, satp
+/// would be Bare-only, SFENCE.VMA illegal and SUM/MXR/TVM read-only zero,
+/// which is what the spec requires of an S-mode without virtual memory.
+pub const VM_SUPPORTED: bool = true;
 pub const SATP_MODE_SV39: u64 = 8;
 
 /// MXL=2 (64-bit) + A, C, I, M, S, U.

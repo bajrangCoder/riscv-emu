@@ -14,6 +14,9 @@ pub enum Exception {
     EnvironmentCallFromU,
     EnvironmentCallFromS,
     EnvironmentCallFromM,
+    InstructionPageFault(u64),
+    LoadPageFault(u64),
+    StorePageFault(u64),
 }
 
 impl Exception {
@@ -32,6 +35,9 @@ impl Exception {
             EnvironmentCallFromU => 8,
             EnvironmentCallFromS => 9,
             EnvironmentCallFromM => 11,
+            InstructionPageFault(_) => 12,
+            LoadPageFault(_) => 13,
+            StorePageFault(_) => 15,
         }
     }
 
@@ -46,7 +52,10 @@ impl Exception {
             | LoadAddressMisaligned(v)
             | LoadAccessFault(v)
             | StoreAddressMisaligned(v)
-            | StoreAccessFault(v) => v,
+            | StoreAccessFault(v)
+            | InstructionPageFault(v)
+            | LoadPageFault(v)
+            | StorePageFault(v) => v,
             _ => 0,
         }
     }
@@ -67,6 +76,9 @@ impl fmt::Display for Exception {
             EnvironmentCallFromU => write!(f, "ecall from U-mode"),
             EnvironmentCallFromS => write!(f, "ecall from S-mode"),
             EnvironmentCallFromM => write!(f, "ecall from M-mode"),
+            InstructionPageFault(a) => write!(f, "instruction page fault ({a:#x})"),
+            LoadPageFault(a) => write!(f, "load page fault ({a:#x})"),
+            StorePageFault(a) => write!(f, "store page fault ({a:#x})"),
         }
     }
 }

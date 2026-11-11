@@ -62,6 +62,8 @@ impl fmt::Write for Out {
 
 // ---- per-task work counters (shared memory, shown by ps) -----------------------------
 
+/// Lives in `.udata`, the one writable region every task's page table maps.
+#[link_section = ".udata"]
 static WORK: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 
 pub fn reset_counter(pid: usize) {
@@ -72,7 +74,7 @@ pub fn reset_counter(pid: usize) {
 
 /// Programs the shell can `spawn`, by index.
 pub const PROGRAMS: &[(&str, extern "C" fn() -> !)] =
-    &[("counter", counter_main), ("clock", clock_main), ("primes", primes_main), ("crasher", crasher_main)];
+    &[("counter", counter_main), ("clock", clock_main), ("primes", primes_main), ("crasher", crasher_main), ("snoop", snoop_main)];
 
 /// Runs in M-mode: sleep until the next interrupt.
 pub extern "C" fn idle_main() -> ! {
@@ -115,6 +117,16 @@ pub extern "C" fn crasher_main() -> ! {
     let v: u64;
     unsafe { asm!("csrr {}, mstatus", out(reg) v) };
     uprintln!("crasher: read mstatus = {v:#x}?! (this should never print)");
+    loop {}
+}
+
+/// Tries to read the shell's stack. It isn't mapped in this task's page
+/// table, so the load page-faults and the kernel kills us.
+pub extern "C" fn snoop_main() -> ! {
+    let target = sched::stack_range(sched::SHELL).1 - 64;
+    uprintln!("snoop: peeking at the shell's stack at {target:#x}...");
+    let v = unsafe { core::ptr::read_volatile(target as *const u64) };
+    uprintln!("snoop: read {v:#x}. Isolation is broken!");
     loop {}
 }
 
@@ -173,7 +185,7 @@ fn run(line: &str) {
         "help" => {
             uprintln!("  ps                 list tasks: state, mode, CPU time, work done");
             uprintln!("  top [n]            live ps, refreshed every 500 ms (n frames, default 10)");
-            uprintln!("  spawn <program>    start counter | clock | primes | crasher");
+            uprintln!("  spawn <program>    start counter | clock | primes | crasher | snoop");
             uprintln!("  kill <pid>         stop a task");
             uprintln!("  sleep <ms>         block this shell; other tasks keep running");
             uprintln!("  uptime             time since boot (rdtime from U-mode)");
@@ -207,7 +219,7 @@ fn run(line: &str) {
                     Some(pid) => uprintln!("started {name} as pid {pid}"),
                     None => uprintln!("no free task slots (max {MAX_TASKS})"),
                 },
-                None => uprintln!("usage: spawn counter|clock|primes|crasher"),
+                None => uprintln!("usage: spawn counter|clock|primes|crasher|snoop"),
             }
         }
         "kill" => match arg.and_then(|a| a.parse::<usize>().ok()) {

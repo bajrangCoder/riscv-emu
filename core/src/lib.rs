@@ -15,6 +15,7 @@ pub mod csr;
 pub mod decode;
 pub mod devices;
 pub mod elf;
+pub mod mmu;
 pub mod trap;
 
 use bus::Bus;
@@ -62,6 +63,7 @@ impl Machine {
     pub fn load_image(&mut self, image: &[u8]) -> Result<(), String> {
         let entry = if elf::is_elf(image) {
             self.cpu.bus.tohost = elf::symbol(image, "tohost").unwrap_or(0);
+            self.cpu.bus.fromhost = elf::symbol(image, "fromhost").unwrap_or(0);
             elf::load(image, &mut self.cpu.bus)?
         } else {
             self.cpu.bus.write_bytes(bus::DRAM_BASE, image)?;
@@ -97,10 +99,47 @@ impl Machine {
             self.cpu.csr.set_pending(csr::IRQ_MTI, fired);
         }
         if self.cpu.bus.attention {
+            if let Some(value) = self.cpu.bus.htif_request.take() {
+                self.serve_htif(value);
+            }
             if let Some(reason) = self.cpu.bus.test.exit.take() {
                 self.status = Status::Exited(reason);
             }
             self.update_interrupts();
+        }
+    }
+
+    /// Serve a `tohost` request, then clear `tohost` (the guest spins until it's 0).
+    fn serve_htif(&mut self, value: u64) {
+        use devices::test_finisher::{decode_htif, HtifRequest};
+        let bus = &mut self.cpu.bus;
+        let mut reply = None;
+        match decode_htif(value) {
+            HtifRequest::Exit(0) => bus.test.exit = Some(ExitReason::Pass),
+            HtifRequest::Exit(code) => bus.test.exit = Some(ExitReason::Fail(code)),
+            HtifRequest::Putchar(c) => {
+                bus.uart.host_write(&[c]);
+                reply = Some(value & !0xffff_ffff_ffff); // ack: same device/command
+            }
+            HtifRequest::Syscall(magic) => {
+                const SYS_WRITE: u64 = 64;
+                let arg = |bus: &mut Bus, i: u64| bus.load(magic + 8 * i, 8).unwrap_or(0);
+                if arg(bus, 0) == SYS_WRITE {
+                    let (buf, len) = (arg(bus, 2), arg(bus, 3));
+                    let bytes: Vec<u8> = (0..len).map(|i| bus.load(buf + i, 1).unwrap_or(0) as u8).collect();
+                    bus.uart.host_write(&bytes);
+                    let _ = bus.store(magic, 8, len); // return value
+                }
+                reply = Some(1);
+            }
+            HtifRequest::Unknown(_) => {}
+        }
+        let tohost = bus.tohost;
+        let _ = bus.store(tohost, 8, 0);
+        bus.htif_request = None; // the clearing store above isn't a request
+        if let (Some(r), true) = (reply, bus.fromhost != 0) {
+            let fromhost = bus.fromhost;
+            let _ = bus.store(fromhost, 8, r);
         }
     }
 

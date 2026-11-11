@@ -5,12 +5,12 @@ browser via WebAssembly, plus bare-metal guest programs (and, eventually, an OS)
 that boot on it.
 
 ```
-core/           emulator core: CPU (RV64IMAC, M/S/U), bus, CLINT, PLIC, UART, ELF loader
+core/           emulator core: CPU (RV64IMAC, M/S/U), Sv39 MMU + TLB, bus, CLINT, PLIC, UART, ELF loader
 cli/            native runner and the riscv-tests runner
 wasm/           wasm-bindgen wrapper around core
 web/            Vite + TypeScript UI, rioterm terminal, emulator in a Web Worker
 guest/hello/    bare-metal shell (polling UART, no interrupts)
-guest/kernel/   preemptive mini kernel: U-mode tasks, syscalls, timer + PLIC interrupts
+guest/kernel/   preemptive mini kernel: U-mode tasks in their own Sv39 address spaces
 ```
 
 The memory map copies QEMU's `virt` machine, so every guest also runs on
@@ -37,7 +37,7 @@ make test          # unit tests
 
 ## The mini kernel
 
-[guest/kernel](guest/kernel/src) is about 850 lines of Rust plus a 50-line
+[guest/kernel](guest/kernel/src) is about 1,000 lines of Rust plus a 50-line
 trap entry in assembly:
 
 - The kernel runs in M-mode and tasks run in U-mode (the idle task runs in
@@ -52,10 +52,17 @@ trap entry in assembly:
   wake-up instead of every 10 ms, so the emulator can sleep.
 - **System calls** via `ecall`: `read`, `write`, `sleep`, `yield`, `exit`,
   `kill`, `spawn`, `task_info`, `poweroff`.
-- **Protection:** `spawn crasher` runs a task that reads `mstatus` from U-mode,
-  and the kernel kills it with an illegal-instruction trap.
+- **Address spaces:** every task has its own Sv39 page table
+  ([vm.rs](guest/kernel/src/vm.rs)) mapping only kernel text and rodata (R+X),
+  the shared `.udata` section (R+W) and its own stack. Kernel data, page
+  tables and other tasks' stacks aren't mapped. Syscalls check user pointers
+  against the caller's mappings.
+- **Protection:**
+  - `spawn crasher` reads `mstatus` from U-mode and is killed by an
+    illegal-instruction trap.
+  - `spawn snoop` reads the shell's stack and is killed by a load page fault.
 
-Shell commands: `ps`, `top`, `spawn counter|clock|primes|crasher`, `kill`, `sleep`, `uptime`.
+Shell commands: `ps`, `top`, `spawn counter|clock|primes|crasher|snoop`, `kill`, `sleep`, `uptime`.
 
 **Time model:** while the guest runs, `mtime` advances one tick per 10
 instructions (10 MHz, about real time at 100 MIPS). While it sleeps in `wfi`
@@ -79,26 +86,31 @@ make riscv-tests        # fetch, build, and run the official suite
 
 [`scripts/build-riscv-tests.sh`](scripts/build-riscv-tests.sh) clones
 [riscv-software-src/riscv-tests](https://github.com/riscv-software-src/riscv-tests)
-into `tests/riscv-tests/` and builds the physical-memory (`p`) environment.
-Tests report results through the HTIF `tohost` word, which the loader finds in
-the ELF symbol table. `target/release/riscv-tests <dir> [filter]` runs them:
+into `tests/riscv-tests/` and builds two environments:
+
+- **`p`:** the test runs on physical memory in M, S or U mode.
+- **`v`:** the same user-level tests run in U-mode under a small S-mode
+  kernel (`env/v/vm.c`) with Sv39 paging, demand-faulting pages in at random
+  physical addresses.
+
+Tests report results through HTIF (the `tohost`/`fromhost` words, found in the
+ELF symbol table): exit codes, console characters and proxied `write`
+syscalls. `target/release/riscv-tests <dir> [filter]` runs them:
 
 ```
-SKIP rv64si-p-dirty               needs the Sv39 MMU (milestone 5)
-SKIP rv64si-p-icache-alias        needs the Sv39 MMU (milestone 5)
+✔ rv64mi-p    17/17
+✔ rv64si-p     7/7
+✔ rv64ua-p    19/19
+✔ rv64ua-v    19/19
+✔ rv64uc-p     1/1
+✔ rv64uc-v     1/1
+✔ rv64ui-p    54/54
+✔ rv64ui-v    54/54
+✔ rv64um-p    13/13
+✔ rv64um-v    13/13
 
-✔ rv64mi    17/17
-✔ rv64si     5/5
-✔ rv64ua    19/19
-✔ rv64uc     1/1
-✔ rv64ui    54/54
-✔ rv64um    13/13
-
-109/109 passed
+198/198 passed
 ```
-
-The two skipped tests build Sv39 page tables. They run automatically once
-`csr::VM_SUPPORTED` is flipped to `true` in milestone 5.
 
 ## Privilege model
 
@@ -115,9 +127,27 @@ M, S and U modes are implemented ([core/src/cpu.rs](core/src/cpu.rs), [core/src/
 - **Privilege checks:** CSR address bits enforce the minimum mode and
   read-only ranges. Counters are gated by `mcounteren`/`scounteren`, and
   `satp`/`SFENCE.VMA`/`WFI`/`SRET` obey TVM, TW and TSR.
-- **Without an MMU** (`VM_SUPPORTED = false`), `satp` is Bare-only,
-  SUM/MXR/TVM read as zero and `SFENCE.VMA` is illegal, as the spec requires of
-  an S-mode without virtual memory.
+
+## Virtual memory (Sv39)
+
+[core/src/mmu.rs](core/src/mmu.rs):
+
+- **Three-level page-table walk** with the spec's leaf checks: reserved
+  W-without-R encodings, misaligned superpages, non-canonical addresses and
+  reserved PTE bits all page-fault.
+- **Permissions:** U pages for U-mode only. S-mode can load and store them
+  only with `SUM` and never executes them. `MXR` makes execute-only pages
+  readable. `MPRV` makes M-mode loads and stores use `MPP`'s privilege.
+- **A/D bits are updated in hardware** after the permission check passes.
+- **TLB:** a 256-entry direct-mapped cache of 4 KiB translations, flushed by
+  `sfence.vma` and `satp` writes. A store to a clean page re-walks to set D.
+  Accesses that straddle a page are split, and a straddling store checks both
+  pages before writing anything.
+- **Cost when paging is off:** none. Whether translation is on is cached in
+  two flags, recomputed only when `satp`, `mstatus` or the mode changes.
+  Compressed instructions decode through a 64K-entry table built once. The
+  hello benchmark runs at ~100 MIPS natively, the same as before the MMU.
+- The CLI prints TLB statistics after a run that used paging.
 
 ## Roadmap
 
@@ -127,7 +157,7 @@ M, S and U modes are implemented ([core/src/cpu.rs](core/src/cpu.rs), [core/src/
 | 2 | Official `riscv-tests` (rv64ui/um/ua/uc/mi): CSR privilege checks, WARL `mstatus`, U-mode | ✅ |
 | 3 | S-mode, trap delegation (`medeleg`/`mideleg`), `sret`, interrupt delivery, `rv64si` tests | ✅ |
 | 4 | CLINT timer + PLIC, UART interrupts, real WFI, preemptive mini kernel guest | ✅ |
-| 5 | Sv39 MMU + TLB | ⬜ |
+| 5 | Sv39 MMU + TLB, riscv-tests `v` env, per-task address spaces in the kernel | ✅ |
 | 6 | virtio-blk → boot **xv6-riscv** | ⬜ |
 | 7 | F/D floating point, device tree, OpenSBI → boot **Linux** | ⬜ |
 | 8 | Framebuffer / virtio-gpu, input, networking, a JIT | ⬜ |
