@@ -6,3 +6,5 @@ web/public/*.elf
 .DS_Store
 tests/riscv-tests/
 .claude/
+third_party/
+web/public/*.img

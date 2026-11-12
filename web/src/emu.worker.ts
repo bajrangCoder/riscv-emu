@@ -140,6 +140,7 @@ self.onmessage = async (e: MessageEvent<ToWorker>) => {
       emu?.free();
       try {
         emu = new Emulator(new Uint8Array(msg.image), DRAM_MB);
+        if (msg.disk) emu.attach_disk(new Uint8Array(msg.disk));
       } catch (err) {
         emu = null;
         running = false;

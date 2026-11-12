@@ -2,6 +2,7 @@ use crate::devices::clint::Clint;
 use crate::devices::plic::Plic;
 use crate::devices::test_finisher::TestFinisher;
 use crate::devices::uart::Uart;
+use crate::devices::virtio_blk::{Ram, VirtioBlk};
 use crate::trap::Exception;
 
 pub const TEST_BASE: u64 = 0x0010_0000;
@@ -12,9 +13,12 @@ pub const PLIC_BASE: u64 = 0x0c00_0000;
 pub const PLIC_SIZE: u64 = 0x400_0000;
 pub const UART_BASE: u64 = 0x1000_0000;
 pub const UART_SIZE: u64 = 0x100;
+pub const VIRTIO_BASE: u64 = 0x1000_1000;
+pub const VIRTIO_SIZE: u64 = 0x1000;
 pub const DRAM_BASE: u64 = 0x8000_0000;
 
-/// PLIC source number of the UART (QEMU virt).
+/// PLIC source numbers (QEMU virt).
+pub const VIRTIO_IRQ: usize = 1;
 pub const UART_IRQ: usize = 10;
 
 /// The system bus: routes physical addresses to DRAM or a device.
@@ -23,6 +27,7 @@ pub struct Bus {
     pub uart: Uart,
     pub clint: Clint,
     pub plic: Plic,
+    pub virtio: VirtioBlk,
     pub test: TestFinisher,
     /// Address of the HTIF `tohost` word (0 = none). riscv-tests report
     /// their result by storing to it: 1 = pass, (n << 1) | 1 = test n failed.
@@ -42,6 +47,7 @@ impl Bus {
             uart: Uart::new(),
             clint: Clint::default(),
             plic: Plic::default(),
+            virtio: VirtioBlk::default(),
             test: TestFinisher::default(),
             tohost: 0,
             fromhost: 0,
@@ -85,6 +91,9 @@ impl Bus {
         if (CLINT_BASE..CLINT_BASE + CLINT_SIZE).contains(&addr) {
             return Ok(self.clint.read(addr - CLINT_BASE, size));
         }
+        if (VIRTIO_BASE..VIRTIO_BASE + VIRTIO_SIZE).contains(&addr) {
+            return Ok(self.virtio.read(addr - VIRTIO_BASE) as u64);
+        }
         if (PLIC_BASE..PLIC_BASE + PLIC_SIZE).contains(&addr) {
             self.attention = true; // a claim changes what is pending
             return Ok(self.plic.read(addr - PLIC_BASE) as u64);
@@ -119,6 +128,16 @@ impl Bus {
         if (CLINT_BASE..CLINT_BASE + CLINT_SIZE).contains(&addr) {
             self.attention = true;
             self.clint.write(addr - CLINT_BASE, size, value);
+            return Ok(());
+        }
+        if (VIRTIO_BASE..VIRTIO_BASE + VIRTIO_SIZE).contains(&addr) {
+            self.attention = true;
+            self.virtio.write(addr - VIRTIO_BASE, value as u32);
+            if self.virtio.notified {
+                // DMA straight into guest RAM; requests complete synchronously.
+                let mut ram = Ram { mem: &mut self.dram, base: DRAM_BASE };
+                self.virtio.process(&mut ram);
+            }
             return Ok(());
         }
         if (PLIC_BASE..PLIC_BASE + PLIC_SIZE).contains(&addr) {

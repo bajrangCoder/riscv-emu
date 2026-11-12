@@ -1,16 +1,17 @@
 # riscv-emu
 
 A RISC-V emulator written from scratch in Rust that runs natively or in the
-browser via WebAssembly, plus bare-metal guest programs (and, eventually, an OS)
-that boot on it.
+browser via WebAssembly. It boots bare-metal programs, a small preemptive
+kernel written for it, and **xv6-riscv**, MIT's teaching Unix, from a virtio disk.
 
 ```
-core/           emulator core: CPU (RV64IMAC, M/S/U), Sv39 MMU + TLB, bus, CLINT, PLIC, UART, ELF loader
+core/           emulator core: CPU (RV64IMAC, M/S/U), Sv39 MMU + TLB, CLINT, PLIC, UART, virtio-blk
 cli/            native runner and the riscv-tests runner
 wasm/           wasm-bindgen wrapper around core
 web/            Vite + TypeScript UI, rioterm terminal, emulator in a Web Worker
 guest/hello/    bare-metal shell (polling UART, no interrupts)
 guest/kernel/   preemptive mini kernel: U-mode tasks in their own Sv39 address spaces
+scripts/        build riscv-tests and xv6 with LLVM (no GCC needed)
 ```
 
 The memory map copies QEMU's `virt` machine, so every guest also runs on
@@ -22,6 +23,7 @@ The memory map copies QEMU's `virt` machine, so every guest also runs on
 | `0x0200_0000` | CLINT: `mtime` (10 MHz), `mtimecmp`, `msip`      |
 | `0x0c00_0000` | PLIC: 2 contexts (M → MEIP, S → SEIP)             |
 | `0x1000_0000` | NS16550A UART, PLIC source 10                    |
+| `0x1000_1000` | virtio-mmio v2 block device, PLIC source 1       |
 | `0x8000_0000` | DRAM                                             |
 
 ## Quick start
@@ -33,7 +35,40 @@ make run           # native: the bare-metal hello shell
 make dev           # browser: http://localhost:5173 (pick a guest in the terminal header)
 make qemu-kernel   # same kernel on QEMU (Ctrl-A X to quit)
 make test          # unit tests
+
+make xv6           # fetch + build xv6-riscv and its fs.img (needs: brew install llvm lld)
+make run-xv6       # boot xv6 natively; `make web-assets` adds it to the browser picker
+make qemu-xv6      # same xv6 on QEMU
 ```
+
+## xv6-riscv
+
+[xv6](https://github.com/mit-pdos/xv6-riscv) boots unmodified from the virtio
+disk, with its shell, pipes, redirection, `mkdir` and file writes. It also
+passes its own `usertests -q` torture suite: 69 tests of fork/exec, pipes,
+memory exhaustion, filesystem limits and kill races, about 27 billion guest
+instructions in ~7 minutes natively, ending in `ALL TESTS PASSED`. [scripts/build-xv6.sh](scripts/build-xv6.sh) pins
+the xv6 commit and builds it with clang and ld.lld instead of a GCC
+cross-toolchain. [scripts/xv6-ld.sh](scripts/xv6-ld.sh) papers over three
+places where xv6's build relies on GNU ld behaviour that lld doesn't share:
+
+- the implicit `start` entry symbol for user programs
+- read-only data merged into the text segment, so every segment is page-aligned for `exec()`
+- `-Ttext 0` below lld's default image base
+
+Current xv6 needs some newer hardware, all implemented here:
+
+- **Sstc** (`stimecmp`, `menvcfg.STCE`): the supervisor sets its own timer, and
+  STIP follows `time >= stimecmp`
+- **Svadu** (`menvcfg.ADUE`): hardware A/D bit updates, which the MMU already did
+- **virtio-mmio v2 block device**
+  ([core/src/devices/virtio_blk.rs](core/src/devices/virtio_blk.rs)): feature
+  negotiation and a split virtqueue (descriptor table, available ring, used
+  ring) in guest RAM. Requests complete synchronously on `QueueNotify`, then
+  raise PLIC source 1.
+
+The CLI takes `--disk FILE`. Guest writes stay in memory, so the image file
+never changes; in the browser, Reset restores the original disk.
 
 ## The mini kernel
 
@@ -158,6 +193,6 @@ M, S and U modes are implemented ([core/src/cpu.rs](core/src/cpu.rs), [core/src/
 | 3 | S-mode, trap delegation (`medeleg`/`mideleg`), `sret`, interrupt delivery, `rv64si` tests | ✅ |
 | 4 | CLINT timer + PLIC, UART interrupts, real WFI, preemptive mini kernel guest | ✅ |
 | 5 | Sv39 MMU + TLB, riscv-tests `v` env, per-task address spaces in the kernel | ✅ |
-| 6 | virtio-blk → boot **xv6-riscv** | ⬜ |
+| 6 | Sstc, virtio-blk, boot **xv6-riscv** (shell + usertests), in the CLI and the browser | ✅ |
 | 7 | F/D floating point, device tree, OpenSBI → boot **Linux** | ⬜ |
 | 8 | Framebuffer / virtio-gpu, input, networking, a JIT | ⬜ |

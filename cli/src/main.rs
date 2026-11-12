@@ -1,6 +1,6 @@
 //! Native runner: the fastest way to develop and debug the emulator.
 //!
-//!   riscv-emu <image.elf|image.bin> [--trace] [--max-steps N] [--mem MB] [--input TEXT]
+//!   riscv-emu <image.elf|image.bin> [--disk FILE] [--trace] [--max-steps N] [--mem MB] [--input TEXT]
 
 use riscv_emu_core::cpu::ABI_NAMES;
 use riscv_emu_core::devices::clint::TIMEBASE_HZ;
@@ -15,15 +15,17 @@ struct Args {
     max_steps: u64,
     mem_mb: usize,
     input: Option<String>,
+    disk: Option<String>,
+    quiet_secs: u64,
 }
 
 fn usage() -> ! {
-    eprintln!("usage: riscv-emu <image> [--trace] [--max-steps N] [--mem MB] [--input TEXT]");
+    eprintln!("usage: riscv-emu <image> [--disk FILE] [--trace] [--max-steps N] [--mem MB] [--input TEXT] [--quiet-secs N]");
     std::process::exit(2);
 }
 
 fn parse_args() -> Args {
-    let mut args = Args { image: String::new(), trace: false, max_steps: u64::MAX, mem_mb: 128, input: None };
+    let mut args = Args { image: String::new(), trace: false, max_steps: u64::MAX, mem_mb: 128, input: None, disk: None, quiet_secs: 2 };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -31,6 +33,10 @@ fn parse_args() -> Args {
             "--max-steps" => args.max_steps = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--mem" => args.mem_mb = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             // Scripted keyboard input; "\n" escapes are expanded.
+            // virtio block device image; guest writes stay in memory.
+            // Scripted runs: stop after this many guest seconds without output.
+            "--quiet-secs" => args.quiet_secs = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
+            "--disk" => args.disk = Some(it.next().unwrap_or_else(|| usage())),
             "--input" => args.input = Some(it.next().unwrap_or_else(|| usage()).replace("\\n", "\n")),
             "-h" | "--help" => usage(),
             _ if args.image.is_empty() => args.image = a,
@@ -64,6 +70,15 @@ fn main() {
     });
 
     let mut m = Machine::new(args.mem_mb << 20);
+    if let Some(path) = &args.disk {
+        match std::fs::read(path) {
+            Ok(img) => m.attach_disk(img),
+            Err(e) => {
+                eprintln!("cannot read disk {path}: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     if let Err(e) = m.load_image(&image) {
         eprintln!("load error: {e}");
         std::process::exit(2);
@@ -92,7 +107,7 @@ fn main() {
     let scripted = args.input.is_some();
     // Scripted runs stop once input is used up and the guest has been quiet
     // for this much guest time (it may have background tasks that never end).
-    const QUIET_TICKS: u64 = 2 * TIMEBASE_HZ;
+    let quiet_ticks: u64 = args.quiet_secs * TIMEBASE_HZ;
     let mut last_activity = 0u64;
 
     while m.status == Status::Running && executed < args.max_steps {
@@ -125,7 +140,7 @@ fn main() {
                     _ => {}
                 }
             }
-            if !m.has_pending_input() && now.saturating_sub(last_activity) > QUIET_TICKS {
+            if !m.has_pending_input() && now.saturating_sub(last_activity) > quiet_ticks {
                 eprintln!("\n[riscv-emu] scripted input used up and the guest went quiet; stopping");
                 break;
             }

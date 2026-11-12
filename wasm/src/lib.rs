@@ -19,6 +19,11 @@ impl Emulator {
         Ok(Emulator { m })
     }
 
+    /// Attach a raw disk image as the virtio block device (before running).
+    pub fn attach_disk(&mut self, image: Vec<u8>) {
+        self.m.attach_disk(image);
+    }
+
     /// Run up to `max_steps` instructions; returns how many ran.
     pub fn run(&mut self, max_steps: u32) -> u32 {
         self.m.run(max_steps as u64) as u32

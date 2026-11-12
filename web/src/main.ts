@@ -169,6 +169,9 @@ const { terminal, focus } = await open($('terminal'), {
   lineHeight: 1.2,
   cursorStyle: 'block',
   scrollback: 5000,
+  // The UART is a raw byte stream with no TTY layer: xv6 sends bare "\n".
+  // Guests that already send "\r\n" are unaffected.
+  convertEol: true,
   theme,
 });
 $('screen').addEventListener('mousedown', () => queueMicrotask(focus));
@@ -214,14 +217,17 @@ worker.onmessage = (e: MessageEvent<FromWorker>) => {
 };
 
 let image: ArrayBuffer | null = null;
+let disk: ArrayBuffer | null = null;
 
-function boot(img: ArrayBuffer) {
+function boot(img: ArrayBuffer, diskImage: ArrayBuffer | null = null) {
   image = img;
+  disk = diskImage;
   prevRegs = [];
   history.fill(0);
   setState('booting');
   terminal.write('\x1bc'); // full terminal reset
-  send({ type: 'boot', image: img.slice(0) });
+  // Fresh copies each boot: Reset starts from the pristine disk again.
+  send({ type: 'boot', image: img.slice(0), disk: diskImage?.slice(0) });
   focus();
 }
 
@@ -236,11 +242,25 @@ ui.run.onclick = () => {
   focus();
 };
 ui.step.onclick = () => send({ type: 'step' });
-ui.reset.onclick = () => image && boot(image);
+ui.reset.onclick = () => image && boot(image, disk);
 
 // ---- guest picker -------------------------------------------------------------
 
 const GUEST_KEY = 'riscv-emu.guest';
+
+/** Bundled guests: a kernel image plus an optional virtio disk image. */
+const GUESTS: Record<string, { kernel: string; disk?: string; hint: string }> = {
+  'kernel.elf': { kernel: 'kernel.elf', hint: 'make web-assets' },
+  'hello.elf': { kernel: 'hello.elf', hint: 'make web-assets' },
+  xv6: { kernel: 'xv6-kernel.elf', disk: 'xv6-fs.img', hint: 'make xv6 web-assets' },
+};
+
+async function fetchAsset(name: string): Promise<ArrayBuffer | null> {
+  const res = await fetch(`/${name}`);
+  // Vite answers unknown paths with index.html; an HTML body means "missing".
+  if (!res.ok || res.headers.get('content-type')?.includes('text/html')) return null;
+  return res.arrayBuffer();
+}
 
 async function bootBundled(name: string) {
   try {
@@ -248,9 +268,19 @@ async function bootBundled(name: string) {
   } catch {
     /* storage may be unavailable; the choice just won't be remembered */
   }
-  const res = await fetch(`/${name}`);
-  if (res.ok) boot(await res.arrayBuffer());
-  else note(31, `${name} not found. Run \`make web-assets\` first.`);
+  const guest = GUESTS[name] ?? GUESTS['kernel.elf'];
+  send({ type: 'pause' }); // stop the previous guest while the new one loads
+  const [kernel, diskImage] = await Promise.all([
+    fetchAsset(guest.kernel),
+    guest.disk ? fetchAsset(guest.disk) : Promise.resolve(null),
+  ]);
+  if (!kernel || (guest.disk && !diskImage)) {
+    terminal.write('\x1bc');
+    setState('halted');
+    note(33, `${guest.kernel}${guest.disk ? ` / ${guest.disk}` : ''} not found. Run \`${guest.hint}\` first.`);
+    return;
+  }
+  boot(kernel, diskImage);
 }
 
 ui.guest.onchange = () => {
@@ -278,6 +308,6 @@ try {
 } catch {
   /* ignore */
 }
-if (![...ui.guest.options].some((o) => o.value === initial)) initial = 'kernel.elf';
+if (!(initial in GUESTS)) initial = 'kernel.elf';
 ui.guest.value = initial;
 bootBundled(initial);

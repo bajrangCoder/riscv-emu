@@ -97,6 +97,7 @@ impl Machine {
         if self.cpu.bus.clint.tick() {
             let fired = self.cpu.bus.clint.timer_pending();
             self.cpu.csr.set_pending(csr::IRQ_MTI, fired);
+            self.update_sstc();
         }
         if self.cpu.bus.attention {
             if let Some(value) = self.cpu.bus.htif_request.take() {
@@ -143,17 +144,29 @@ impl Machine {
         }
     }
 
+    /// Sstc comparator: STIP = time >= stimecmp (only while menvcfg.STCE is set).
+    #[inline(always)]
+    fn update_sstc(&mut self) {
+        if self.cpu.csr.sstc() {
+            let fired = self.cpu.bus.clint.mtime >= self.cpu.csr.raw(csr::STIMECMP);
+            self.cpu.csr.set_pending(csr::IRQ_STI, fired);
+        }
+    }
+
     /// Recompute the hardware-driven bits of `mip` from the devices.
     fn update_interrupts(&mut self) {
         let bus = &mut self.cpu.bus;
         bus.attention = false;
         let uart_line = bus.uart.irq_line();
         bus.plic.set_level(bus::UART_IRQ, uart_line);
+        let virtio_line = bus.virtio.irq_line();
+        bus.plic.set_level(bus::VIRTIO_IRQ, virtio_line);
         let csr = &mut self.cpu.csr;
         csr.set_pending(csr::IRQ_MTI, bus.clint.timer_pending());
         csr.set_pending(csr::IRQ_MSI, bus.clint.msip & 1 != 0);
         csr.set_pending(csr::IRQ_MEI, bus.plic.interrupt(0));
         csr.set_pending(csr::IRQ_SEI, bus.plic.interrupt(1));
+        self.update_sstc();
     }
 
     /// Run up to `max_steps` instructions. Returns how many ran.
@@ -186,11 +199,29 @@ impl Machine {
         self.update_interrupts();
     }
 
-    /// Timer ticks until the machine timer fires, if it's armed and enabled.
+    /// Timer ticks until the next armed and enabled timer fires: the CLINT
+    /// machine timer or the Sstc supervisor timer (`stimecmp`).
     pub fn ticks_until_timer(&self) -> Option<u64> {
-        let clint = &self.cpu.bus.clint;
-        let enabled = self.cpu.csr.raw(csr::MIE) >> csr::IRQ_MTI & 1 == 1;
-        (enabled && clint.mtimecmp != u64::MAX).then(|| clint.mtimecmp.saturating_sub(clint.mtime))
+        let csr = &self.cpu.csr;
+        let mtime = self.cpu.bus.clint.mtime;
+        let mie = csr.raw(csr::MIE);
+        let mut deadlines = [None, None];
+        if mie >> csr::IRQ_MTI & 1 == 1 && self.cpu.bus.clint.mtimecmp != u64::MAX {
+            deadlines[0] = Some(self.cpu.bus.clint.mtimecmp);
+        }
+        if csr.sstc() && mie >> csr::IRQ_STI & 1 == 1 && csr.raw(csr::STIMECMP) != u64::MAX {
+            deadlines[1] = Some(csr.raw(csr::STIMECMP));
+        }
+        deadlines.into_iter().flatten().min().map(|d| d.saturating_sub(mtime))
+    }
+
+    /// Attach a raw disk image as the virtio block device.
+    pub fn attach_disk(&mut self, image: Vec<u8>) {
+        self.cpu.bus.virtio.attach(image);
+    }
+
+    pub fn disk_image(&self) -> &[u8] {
+        self.cpu.bus.virtio.image()
     }
 
     pub fn has_pending_input(&self) -> bool {
@@ -249,6 +280,47 @@ mod tests {
         m.cpu.bus.store(claim, 4, bus::UART_IRQ as u64).unwrap(); // complete
         m.advance_time(0);
         assert_eq!(mip(&m) >> csr::IRQ_MEI & 1, 1, "more data, so it fires again");
+    }
+
+    #[test]
+    fn sstc_drives_stip_from_stimecmp() {
+        let mut m = Machine::new(1 << 16);
+        let stip = |m: &Machine| m.cpu.csr.raw(csr::MIP) >> csr::IRQ_STI & 1;
+        m.cpu.csr.write(csr::STIMECMP, 500);
+        m.advance_time(1_000);
+        assert_eq!(stip(&m), 0, "comparator ignored until menvcfg.STCE");
+
+        m.cpu.csr.write(csr::MENVCFG, csr::MENVCFG_STCE);
+        m.advance_time(0);
+        assert_eq!(stip(&m), 1, "time 1000 >= stimecmp 500");
+        m.cpu.csr.write(csr::MIP, 0);
+        assert_eq!(stip(&m), 1, "STIP is read-only under Sstc");
+
+        m.cpu.csr.write(csr::STIMECMP, 5_000); // the handler re-arms the timer
+        m.advance_time(0);
+        assert_eq!(stip(&m), 0);
+    }
+
+    #[test]
+    fn transmit_polling_is_not_idle() {
+        // Like xv6's uartputc_sync: poll LSR, write THR, for a long message.
+        let mut m = Machine::new(1 << 16);
+        for i in 0..10_000 {
+            m.cpu.bus.load(UART_BASE + 5, 1).unwrap();
+            m.cpu.bus.store(UART_BASE, 1, b'a' as u64 + i % 26).unwrap();
+        }
+        assert_eq!(m.cpu.bus.uart.empty_polls, 0);
+    }
+
+    #[test]
+    fn ticks_until_timer_sees_sstc() {
+        let mut m = Machine::new(1 << 16);
+        assert_eq!(m.ticks_until_timer(), None);
+        m.cpu.csr.write(csr::MENVCFG, csr::MENVCFG_STCE);
+        m.cpu.csr.write(csr::MIE, 1 << csr::IRQ_STI);
+        m.cpu.csr.write(csr::STIMECMP, 700);
+        m.advance_time(200);
+        assert_eq!(m.ticks_until_timer(), Some(500));
     }
 
     #[test]

@@ -108,6 +108,9 @@ impl Uart {
             RBR_THR_DLL if self.dlab() => self.dll = value,
             RBR_THR_DLL => {
                 self.output.push(value);
+                // A guest polling LSR between characters it sends is
+                // transmitting, not waiting for input.
+                self.empty_polls = 0;
                 self.thre_pending = true; // sent instantly, so THR is empty again
             }
             IER_DLM if self.dlab() => self.dlm = value,

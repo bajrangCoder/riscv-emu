@@ -15,6 +15,8 @@ pub const SEPC: u16 = 0x141;
 pub const SCAUSE: u16 = 0x142;
 pub const STVAL: u16 = 0x143;
 pub const SIP: u16 = 0x144;
+/// Sstc: supervisor timer compare (fires STIP when time >= stimecmp).
+pub const STIMECMP: u16 = 0x14d;
 pub const SATP: u16 = 0x180;
 
 // ---- machine ----
@@ -64,6 +66,13 @@ pub const MSTATUS_TSR: u64 = 1 << 22;
 const MSTATUS_XLEN: u64 = (2 << 32) | (2 << 34);
 const SSTATUS_UXL: u64 = 3 << 32;
 
+// ---- menvcfg fields ----
+/// Sstc enable: stimecmp exists and drives STIP.
+pub const MENVCFG_STCE: u64 = 1 << 63;
+/// Svadu enable: hardware updates PTE A/D bits.
+pub const MENVCFG_ADUE: u64 = 1 << 61;
+const MENVCFG_WRITABLE: u64 = MENVCFG_STCE | MENVCFG_ADUE | 1; // + FIOM
+
 // ---- interrupt bits (mip / mie) ----
 pub const IRQ_SSI: u64 = 1;
 pub const IRQ_MSI: u64 = 3;
@@ -103,7 +112,15 @@ impl Default for Csr {
 
 impl Csr {
     pub fn new() -> Self {
-        Csr { regs: Box::new([0; 4096]), instret: 0, instret_written: false }
+        let mut csr = Csr { regs: Box::new([0; 4096]), instret: 0, instret_written: false };
+        csr.regs[STIMECMP as usize] = u64::MAX; // no supervisor timer until armed
+        csr
+    }
+
+    /// Sstc is enabled: STIP follows `time >= stimecmp`.
+    #[inline(always)]
+    pub fn sstc(&self) -> bool {
+        self.raw(MENVCFG) & MENVCFG_STCE != 0
     }
 
     /// Whether this CSR is implemented. Accessing anything else is an illegal instruction.
@@ -121,6 +138,7 @@ impl Csr {
                 | STVAL
                 | SIP
                 | SATP
+                | STIMECMP
                 | MSTATUS
                 | MISA
                 | MEDELEG
@@ -218,11 +236,14 @@ impl Csr {
             MEDELEG => self.set_raw(MEDELEG, value & DELEGABLE_EXCEPTIONS),
             MIDELEG => self.set_raw(MIDELEG, value & S_INTERRUPTS),
             MIE => self.set_raw(MIE, value & ALL_INTERRUPTS),
-            // Software can set/clear the S-level pending bits; M-level ones come from devices.
+            // Software can set/clear the S-level pending bits; M-level ones come
+            // from devices, and with Sstc on, STIP comes from the comparator.
             MIP => {
-                let v = merge(self.raw(MIP), value, S_INTERRUPTS);
+                let mask = if self.sstc() { S_INTERRUPTS & !(1 << IRQ_STI) } else { S_INTERRUPTS };
+                let v = merge(self.raw(MIP), value, mask);
                 self.set_raw(MIP, v);
             }
+            MENVCFG => self.set_raw(MENVCFG, value & MENVCFG_WRITABLE),
             SIE => {
                 let mask = self.raw(MIDELEG);
                 let v = merge(self.raw(MIE), value, mask);

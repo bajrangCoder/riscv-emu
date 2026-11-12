@@ -1,7 +1,7 @@
 // Messages between the UI thread and the emulator worker.
 
 export type ToWorker =
-  | { type: 'boot'; image: ArrayBuffer }
+  | { type: 'boot'; image: ArrayBuffer; disk?: ArrayBuffer }
   | { type: 'input'; data: Uint8Array }
   | { type: 'pause' }
   | { type: 'resume' }

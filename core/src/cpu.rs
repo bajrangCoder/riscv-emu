@@ -455,6 +455,13 @@ impl Cpu {
         if writes && Csr::is_read_only(addr) {
             return false;
         }
+        // Sstc: S-mode may touch stimecmp only if M-mode enabled it and the time counter.
+        if addr == csr::STIMECMP
+            && self.mode == MODE_SUPERVISOR
+            && (!self.csr.sstc() || self.csr.raw(csr::MCOUNTEREN) & 0b10 == 0)
+        {
+            return false;
+        }
         // mstatus.TVM traps S-mode satp accesses (so a hypervisor-ish M-mode can emulate them).
         if addr == csr::SATP && self.mode == MODE_SUPERVISOR && self.status() & csr::MSTATUS_TVM != 0 {
             return false;
@@ -572,6 +579,9 @@ impl Cpu {
             }
             if matches!(addr, csr::SATP | csr::MSTATUS | csr::SSTATUS) {
                 self.update_paging();
+            }
+            if matches!(addr, csr::STIMECMP | csr::MENVCFG) {
+                self.bus.attention = true; // re-evaluate STIP
             }
         }
         self.regs[rd] = old;
