@@ -1,12 +1,12 @@
 // Runs the emulator off the main thread so the UI never stalls.
 
 import init, { Emulator } from './pkg/riscv_emu_wasm.js';
-import type { ExitStatus, FromWorker, Stats, ToWorker } from './protocol';
+import type { ExitStatus, FromWorker, MachineConfig, Stats, ToWorker } from './protocol';
 
-const DRAM_MB = 128;
 const BATCH = 100_000; // instructions per call into wasm
 const SLICE_MS = 12; // run this long before yielding to the event loop
 const STATS_MS = 250;
+const FRAME_MS = 33;
 
 let emu: Emulator | null = null;
 let running = false;
@@ -57,12 +57,13 @@ function sendStats(force = false) {
   const stats: Stats = {
     pc: hex(emu.pc()),
     next: emu.next_inst(),
-    instret: emu.instret(),
+    instret: emu.executed(),
     mips,
     idle: running && idle,
     mode: emu.mode(),
     uptimeMs,
     regs: Array.from(emu.regs(), hex),
+    regions: emu.jit_compiled(),
   };
   post({ type: 'stats', stats });
 }
@@ -71,6 +72,40 @@ function flushOutput() {
   if (!emu) return;
   const out = emu.take_output();
   if (out.length) post({ type: 'output', data: out }, [out.buffer]);
+}
+
+let lastFrameAt = 0;
+
+function sendFrame() {
+  const now = performance.now();
+  if (!emu || now - lastFrameAt < FRAME_MS) return;
+  const pixels = emu.take_frame();
+  if (!pixels) return;
+  lastFrameAt = now;
+  post({ type: 'frame', width: Emulator.screen_width(), height: Emulator.screen_height(), pixels }, [pixels.buffer]);
+}
+
+// ---- optional network relay ---------------------------------------------------
+
+let relay: WebSocket | null = null;
+
+function connectRelay(url: string) {
+  const socket = new WebSocket(url);
+  socket.binaryType = 'arraybuffer';
+  socket.onmessage = (e) => {
+    if (relay !== socket || !(e.data instanceof ArrayBuffer)) return;
+    emu?.push_packet(new Uint8Array(e.data));
+    wake();
+  };
+  socket.onerror = () => post({ type: 'output', data: new TextEncoder().encode(`\r\n[network relay ${url} unreachable]\r\n`) });
+  relay = socket;
+}
+
+function sendPackets() {
+  if (!emu || !relay) return;
+  for (let p = emu.take_packet(); p; p = emu.take_packet()) {
+    if (relay.readyState === WebSocket.OPEN) relay.send(p as Uint8Array<ArrayBuffer>);
+  }
 }
 
 function finishIfExited(): boolean {
@@ -100,7 +135,7 @@ function tick() {
 
   idle = false;
   const start = performance.now();
-  const before = emu.instret();
+  const before = emu.executed();
   try {
     while (performance.now() - start < SLICE_MS) {
       emu.run(BATCH);
@@ -121,13 +156,32 @@ function tick() {
   uptimeMs += elapsed;
   if (!idle) {
     busyMs += elapsed;
-    busyInstret += emu.instret() - before;
+    busyInstret += emu.executed() - before;
   }
 
   flushOutput();
+  sendFrame();
+  sendPackets();
   if (finishIfExited()) return;
   sendStats();
   schedule(idle);
+}
+
+/** The host gave a sleeping guest something to do. */
+function wake() {
+  idle = false;
+  schedule(false);
+}
+
+function build(c: MachineConfig): Emulator {
+  const bytes = (b: ArrayBuffer) => new Uint8Array(b);
+  const memory = c.memoryMB ?? 128;
+  const e = c.firmware
+    ? Emulator.boot(bytes(c.firmware), bytes(c.image), c.initrd && bytes(c.initrd), c.cmdline ?? '', memory)
+    : new Emulator(bytes(c.image), memory);
+  if (c.disk) e.attach_disk(bytes(c.disk));
+  if (c.jit) e.enable_jit();
+  return e;
 }
 
 const ready = init();
@@ -138,11 +192,16 @@ self.onmessage = async (e: MessageEvent<ToWorker>) => {
     case 'boot':
       await ready;
       emu?.free();
+      emu = null;
+      relay?.close();
+      relay = null;
       try {
-        emu = new Emulator(new Uint8Array(msg.image), DRAM_MB);
-        if (msg.disk) emu.attach_disk(new Uint8Array(msg.disk));
+        emu = build(msg.machine);
+        if (msg.machine.network) {
+          emu.use_host_network();
+          connectRelay(msg.machine.network);
+        }
       } catch (err) {
-        emu = null;
         running = false;
         post({ type: 'error', message: `cannot load image: ${err}` });
         return;
@@ -158,9 +217,16 @@ self.onmessage = async (e: MessageEvent<ToWorker>) => {
     case 'input':
       if (emu) {
         emu.push_input(msg.data);
-        idle = false;
-        schedule(false);
+        wake();
       }
+      break;
+    case 'key':
+      emu?.key(msg.code, msg.down);
+      wake();
+      break;
+    case 'pointer':
+      emu?.pointer(msg.x, msg.y, msg.pressed);
+      wake();
       break;
     case 'pause':
       running = false;

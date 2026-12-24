@@ -39,9 +39,11 @@ pub fn imm_j(inst: u32) -> u64 {
 // ---- encoders used by the compressed expander ------------------------------
 
 const LOAD: u32 = 0x03;
+const LOAD_FP: u32 = 0x07;
 const OP_IMM: u32 = 0x13;
 const OP_IMM_32: u32 = 0x1b;
 const STORE: u32 = 0x23;
+const STORE_FP: u32 = 0x27;
 const OP: u32 = 0x33;
 const LUI: u32 = 0x37;
 const OP_32: u32 = 0x3b;
@@ -100,8 +102,7 @@ fn sext(v: u32, width: u32) -> i32 {
 }
 
 /// Expand a 16-bit RV64C instruction into its 32-bit equivalent.
-/// Returns `None` for illegal/reserved encodings and for the C.F* (float)
-/// forms, which we don't support yet.
+/// Returns `None` for illegal/reserved encodings.
 pub fn expand_compressed(c: u16) -> Option<u32> {
     let f3 = bits(c, 15, 13);
     let rd = bits(c, 11, 7); // full register field (quadrants 1, 2)
@@ -126,20 +127,20 @@ pub fn expand_compressed(c: u16) -> Option<u32> {
             let imm = bits(c, 12, 10) << 3 | bit(c, 6) << 2 | bit(c, 5) << 6;
             i(imm as i32, rs1p, 2, rdp, LOAD)
         }
-        (0, 3) => {
-            // C.LD
+        (0, 1) | (0, 3) => {
+            // C.FLD / C.LD
             let imm = bits(c, 12, 10) << 3 | bits(c, 6, 5) << 6;
-            i(imm as i32, rs1p, 3, rdp, LOAD)
+            i(imm as i32, rs1p, 3, rdp, if f3 == 1 { LOAD_FP } else { LOAD })
         }
         (0, 6) => {
             // C.SW
             let imm = bits(c, 12, 10) << 3 | bit(c, 6) << 2 | bit(c, 5) << 6;
             s(imm as i32, rdp, rs1p, 2, STORE)
         }
-        (0, 7) => {
-            // C.SD
+        (0, 5) | (0, 7) => {
+            // C.FSD / C.SD
             let imm = bits(c, 12, 10) << 3 | bits(c, 6, 5) << 6;
-            s(imm as i32, rdp, rs1p, 3, STORE)
+            s(imm as i32, rdp, rs1p, 3, if f3 == 5 { STORE_FP } else { STORE })
         }
 
         // ---------------- quadrant 1 ----------------
@@ -222,13 +223,13 @@ pub fn expand_compressed(c: u16) -> Option<u32> {
             let imm = bit(c, 12) << 5 | bits(c, 6, 4) << 2 | bits(c, 3, 2) << 6;
             i(imm as i32, 2, 2, rd, LOAD)
         }
-        (2, 3) => {
-            // C.LDSP
-            if rd == 0 {
+        (2, 1) | (2, 3) => {
+            // C.FLDSP / C.LDSP (f0 is a real register, x0 isn't a valid target)
+            if f3 == 3 && rd == 0 {
                 return None;
             }
             let imm = bit(c, 12) << 5 | bits(c, 6, 5) << 3 | bits(c, 4, 2) << 6;
-            i(imm as i32, 2, 3, rd, LOAD)
+            i(imm as i32, 2, 3, rd, if f3 == 1 { LOAD_FP } else { LOAD })
         }
         (2, 4) => match (bit(c, 12), rd, rs2) {
             (0, 0, 0) => return None,
@@ -243,12 +244,12 @@ pub fn expand_compressed(c: u16) -> Option<u32> {
             let imm = bits(c, 12, 9) << 2 | bits(c, 8, 7) << 6;
             s(imm as i32, rs2, 2, 2, STORE)
         }
-        (2, 7) => {
-            // C.SDSP
+        (2, 5) | (2, 7) => {
+            // C.FSDSP / C.SDSP
             let imm = bits(c, 12, 10) << 3 | bits(c, 9, 7) << 6;
-            s(imm as i32, rs2, 2, 3, STORE)
+            s(imm as i32, rs2, 2, 3, if f3 == 5 { STORE_FP } else { STORE })
         }
-        _ => return None, // C.FLD/C.FSD/C.FLDSP/C.FSDSP and reserved
+        _ => return None, // reserved
     };
     Some(inst)
 }

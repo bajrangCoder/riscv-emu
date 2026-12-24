@@ -5,7 +5,7 @@
 //! is S or U. For loads and stores, M-mode with `mstatus.MPRV` set uses
 //! `mstatus.MPP` instead.
 
-use crate::cpu::{Cpu, MODE_MACHINE, MODE_USER};
+use crate::cpu::{Cpu, MODE_MACHINE, MODE_SUPERVISOR, MODE_USER};
 use crate::csr;
 use crate::trap::Exception;
 
@@ -62,27 +62,129 @@ struct TlbEntry {
 
 pub struct Tlb {
     entries: Box<[TlbEntry; TLB_SIZE]>,
+    /// 2 MiB groups (hashed) with a cached slice of a superpage. An
+    /// `sfence.vma` for one address there must drop every slice.
+    superpages: [bool; TLB_SIZE],
+    gigapages: bool,
     pub hits: u64,
     pub misses: u64,
 }
 
 impl Default for Tlb {
     fn default() -> Self {
-        Tlb { entries: Box::new([TlbEntry { vpn: INVALID, frame: 0, pte: 0 }; TLB_SIZE]), hits: 0, misses: 0 }
+        Tlb {
+            entries: Box::new([TlbEntry { vpn: INVALID, frame: 0, pte: 0 }; TLB_SIZE]),
+            superpages: [false; TLB_SIZE],
+            gigapages: false,
+            hits: 0,
+            misses: 0,
+        }
     }
 }
 
 impl Tlb {
-    /// `sfence.vma` and `satp` writes. We ignore ASIDs and flush everything.
+    /// We ignore ASIDs, so address-space switches flush everything.
     pub fn flush(&mut self) {
         for e in self.entries.iter_mut() {
             e.vpn = INVALID;
         }
+        self.superpages = [false; TLB_SIZE];
+        self.gigapages = false;
     }
 
     #[inline(always)]
     fn slot(vpn: u64) -> usize {
         (vpn as usize) & (TLB_SIZE - 1)
+    }
+}
+
+// ---- direct RAM access ---------------------------------------------------------------
+
+/// Guest page -> host pointer, for pages of RAM whose translation and
+/// permissions have already been checked. This is the fast path of every
+/// fetch, load and store; anything it can't serve (devices, page faults,
+/// first touches) misses and goes through [`Cpu::translate`].
+///
+/// Generated code reads these tables directly, so the layout is fixed.
+#[repr(C)]
+pub struct DirectMap {
+    tables: [[[Direct; Self::SLOTS]; CONTEXTS]; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Direct {
+    /// Virtual page address, or `INVALID`.
+    pub page: u64,
+    /// Host address = virtual address + this (wrapping).
+    pub offset: u64,
+}
+
+/// What an access may touch depends only on these: U, S, S with SUM, M.
+pub const CONTEXTS: usize = 4;
+const CONTEXT_M: usize = 3;
+
+impl Default for DirectMap {
+    fn default() -> Self {
+        DirectMap { tables: [[[Direct { page: INVALID, offset: 0 }; Self::SLOTS]; CONTEXTS]; 3] }
+    }
+}
+
+impl DirectMap {
+    pub const SLOTS: usize = 256;
+
+    fn index(access: Access) -> usize {
+        match access {
+            Access::Load => 0,
+            Access::Store => 1,
+            Access::Fetch => 2,
+        }
+    }
+
+    /// Byte offset of one table, for generated code.
+    pub fn table_offset(access: Access, context: usize) -> usize {
+        (Self::index(access) * CONTEXTS + context) * Self::SLOTS * std::mem::size_of::<Direct>()
+    }
+
+    #[inline(always)]
+    fn slot(va: u64) -> usize {
+        (va >> PAGE_SHIFT) as usize & (Self::SLOTS - 1)
+    }
+
+    /// Host pointer for an aligned access, if the page is mapped.
+    #[inline(always)]
+    fn lookup(&self, access: Access, context: usize, va: u64, size: u64) -> Option<*mut u8> {
+        let e = &self.tables[Self::index(access)][context][Self::slot(va)];
+        // Keeping the low bits makes a misaligned access miss, too.
+        (e.page == va & (!PAGE_OFFSET | (size - 1))).then(|| va.wrapping_add(e.offset) as usize as *mut u8)
+    }
+
+    fn insert(&mut self, access: Access, context: usize, va: u64, host: u64) {
+        let page = va & !PAGE_OFFSET;
+        self.tables[Self::index(access)][context][Self::slot(va)] = Direct { page, offset: host.wrapping_sub(page) };
+    }
+
+    /// Forget translated contexts (all but M).
+    fn flush(&mut self) {
+        for t in &mut self.tables {
+            t[..CONTEXT_M].as_flattened_mut().iter_mut().for_each(|e| e.page = INVALID);
+        }
+    }
+
+    fn flush_page(&mut self, va: u64) {
+        for t in &mut self.tables {
+            for context in &mut t[..CONTEXT_M] {
+                let e = &mut context[Self::slot(va)];
+                if e.page == va & !PAGE_OFFSET {
+                    e.page = INVALID;
+                }
+            }
+        }
+    }
+
+    /// Send every store through the slow path again, in all contexts.
+    pub fn flush_stores(&mut self) {
+        self.tables[Self::index(Access::Store)].as_flattened_mut().iter_mut().for_each(|e| e.page = INVALID);
     }
 }
 
@@ -120,11 +222,71 @@ impl Cpu {
     }
 
     /// Recompute the cached translation switches. Call after any change to
-    /// satp, mstatus (MPRV/MPP) or the privilege mode.
+    /// satp, mstatus (MPRV/MPP/SUM/MXR) or the privilege mode.
     pub fn update_paging(&mut self) {
         let sv39 = self.csr.raw(csr::SATP) >> 60 == csr::SATP_MODE_SV39;
+        let data_mode = self.effective_mode(Access::Load);
         self.xlate_fetch = sv39 && self.mode != MODE_MACHINE;
-        self.xlate_data = sv39 && self.effective_mode(Access::Load) != MODE_MACHINE;
+        self.xlate_data = sv39 && data_mode != MODE_MACHINE;
+
+        let mstatus = self.csr.raw(csr::MSTATUS);
+        self.fetch_context = self.mode as usize;
+        self.data_context = match data_mode {
+            MODE_SUPERVISOR if mstatus & csr::MSTATUS_SUM != 0 => 2,
+            mode => mode as usize,
+        };
+        let mxr = mstatus & csr::MSTATUS_MXR != 0;
+        if mxr != self.mxr {
+            self.mxr = mxr;
+            self.direct.flush();
+        }
+    }
+
+    /// `satp` changed: a new address space.
+    pub(crate) fn flush_translations(&mut self) {
+        self.tlb.flush();
+        self.direct.flush();
+    }
+
+    /// `sfence.vma` for one address.
+    pub(crate) fn flush_address(&mut self, va: u64) {
+        let vpn = va >> PAGE_SHIFT;
+        if self.tlb.gigapages || self.tlb.superpages[Tlb::slot(vpn >> 9)] {
+            return self.flush_translations();
+        }
+        let e = &mut self.tlb.entries[Tlb::slot(vpn)];
+        if e.vpn == vpn {
+            e.vpn = INVALID;
+        }
+        self.direct.flush_page(va);
+    }
+
+    /// Remember that this access to `va`, translated to `pa`, was allowed.
+    fn map_direct(&mut self, access: Access, va: u64, pa: u64) {
+        let Some(host) = self.bus.direct_page(pa, access == Access::Store) else { return };
+        let context = if access == Access::Fetch { self.fetch_context } else { self.data_context };
+        self.direct.insert(access, context, va, host);
+    }
+
+    /// Where in RAM `pc` points, if its page has been fetched from already.
+    #[inline(always)]
+    pub(crate) fn pc_in_ram(&self) -> Option<usize> {
+        let p = self.direct.lookup(Access::Fetch, self.fetch_context, self.pc, 1)?;
+        Some(p as usize - self.bus.dram.as_ptr() as usize)
+    }
+
+    /// Fetch 4 bytes at `pc`, which must not be in the last halfword of a page.
+    #[inline(always)]
+    pub(crate) fn fetch_word(&mut self) -> Result<Option<u32>, Exception> {
+        // size 1: instructions only need halfword alignment, which pc always has
+        if let Some(p) = self.direct.lookup(Access::Fetch, self.fetch_context, self.pc, 1) {
+            // SAFETY: the table only holds pages of `bus.dram`, which never
+            // moves, and the caller guarantees the word doesn't leave the page.
+            return Ok(Some(unsafe { p.cast::<u32>().read_unaligned() }));
+        }
+        let pa = self.translate(self.pc, Access::Fetch)?;
+        self.map_direct(Access::Fetch, self.pc, pa);
+        Ok(self.bus.load(pa, 4).ok().map(|w| w as u32))
     }
 
     /// Virtual -> physical address. Inlined: with paging off it's one flag test.
@@ -204,6 +366,11 @@ impl Cpu {
             let frame = ppn | ((va >> PAGE_SHIFT) & superpage_mask);
             let vpn = va >> PAGE_SHIFT;
             self.tlb.entries[Tlb::slot(vpn)] = TlbEntry { vpn, frame, pte: updated };
+            match level {
+                0 => {}
+                1 => self.tlb.superpages[Tlb::slot(vpn >> 9)] = true,
+                _ => self.tlb.gigapages = true,
+            }
             return Ok(frame << PAGE_SHIFT | va & PAGE_OFFSET);
         }
         Err(fault)
@@ -212,20 +379,56 @@ impl Cpu {
     /// Load through the MMU.
     #[inline(always)]
     pub fn read(&mut self, va: u64, size: u8) -> Result<u64, Exception> {
+        if let Some(p) = self.direct.lookup(Access::Load, self.data_context, va, size as u64) {
+            // SAFETY: the page is in `bus.dram`, which never moves, and an
+            // aligned access stays inside it.
+            return Ok(unsafe {
+                match size {
+                    1 => p.read() as u64,
+                    2 => p.cast::<u16>().read() as u64,
+                    4 => p.cast::<u32>().read() as u64,
+                    _ => p.cast::<u64>().read(),
+                }
+            });
+        }
+        self.read_slow(va, size)
+    }
+
+    #[inline(never)]
+    fn read_slow(&mut self, va: u64, size: u8) -> Result<u64, Exception> {
         if va & PAGE_OFFSET > PAGE_OFFSET + 1 - size as u64 {
             return self.read_split(va, size);
         }
         let pa = self.translate(va, Access::Load)?;
+        self.map_direct(Access::Load, va, pa);
         self.bus.load(pa, size).map_err(|_| Exception::LoadAccessFault(va))
     }
 
     /// Store through the MMU.
     #[inline(always)]
     pub fn write(&mut self, va: u64, size: u8, value: u64) -> Result<(), Exception> {
+        if let Some(p) = self.direct.lookup(Access::Store, self.data_context, va, size as u64) {
+            // SAFETY: as in `read`.
+            unsafe {
+                match size {
+                    1 => p.write(value as u8),
+                    2 => p.cast::<u16>().write(value as u16),
+                    4 => p.cast::<u32>().write(value as u32),
+                    _ => p.cast::<u64>().write(value),
+                }
+            }
+            return Ok(());
+        }
+        self.write_slow(va, size, value)
+    }
+
+    #[inline(never)]
+    fn write_slow(&mut self, va: u64, size: u8, value: u64) -> Result<(), Exception> {
         if va & PAGE_OFFSET > PAGE_OFFSET + 1 - size as u64 {
             return self.write_split(va, size, value);
         }
         let pa = self.translate(va, Access::Store)?;
+        self.map_direct(Access::Store, va, pa);
         self.bus.store(pa, size, value).map_err(|_| Exception::StoreAccessFault(va))
     }
 

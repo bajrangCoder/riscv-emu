@@ -1,13 +1,35 @@
 //! Native runner: the fastest way to develop and debug the emulator.
 //!
-//!   riscv-emu <image.elf|image.bin> [--disk FILE] [--trace] [--max-steps N] [--mem MB] [--input TEXT]
+//! See USAGE for the options.
 
 use riscv_emu_core::cpu::ABI_NAMES;
 use riscv_emu_core::devices::clint::TIMEBASE_HZ;
-use riscv_emu_core::{ExitReason, Machine, Status};
+use riscv_emu_core::devices::framebuffer;
+use riscv_emu_core::{fdt, BootConfig, ExitReason, Machine, Status};
 use std::io::{Read, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+const USAGE: &str = "\
+usage: riscv-emu <image> [options]
+
+  <image>            ELF or raw binary; with --bios, also a Linux Image
+
+  --bios FILE        boot through M-mode firmware (OpenSBI fw_dynamic.bin);
+                     <image> then runs in S-mode with a device tree
+  --initrd FILE      initial RAM disk (with --bios)
+  --append TEXT      kernel command line (with --bios)
+  --disk FILE        virtio disk image; guest writes stay in memory
+  --mem MB           RAM size (default 128)
+
+  --input TEXT       scripted keyboard input; \\n is Enter
+  --prompt TEXT      send --input one line at a time, each time the guest's
+                     output ends with TEXT
+  --quiet-secs N     with --input: stop after N guest seconds of silence (default 2)
+  --max-steps N      stop after N instructions
+  --trace            print every instruction
+  --screenshot FILE  write the framebuffer as a PPM image on exit
+  --dump-dtb FILE    write the generated device tree and exit";
 
 struct Args {
     image: String,
@@ -17,24 +39,47 @@ struct Args {
     input: Option<String>,
     disk: Option<String>,
     quiet_secs: u64,
+    bios: Option<String>,
+    initrd: Option<String>,
+    append: String,
+    prompt: Option<String>,
+    screenshot: Option<String>,
+    dump_dtb: Option<String>,
 }
 
 fn usage() -> ! {
-    eprintln!("usage: riscv-emu <image> [--disk FILE] [--trace] [--max-steps N] [--mem MB] [--input TEXT] [--quiet-secs N]");
+    eprintln!("{USAGE}");
     std::process::exit(2);
 }
 
 fn parse_args() -> Args {
-    let mut args = Args { image: String::new(), trace: false, max_steps: u64::MAX, mem_mb: 128, input: None, disk: None, quiet_secs: 2 };
+    let mut args = Args {
+        image: String::new(),
+        trace: false,
+        max_steps: u64::MAX,
+        mem_mb: 128,
+        input: None,
+        disk: None,
+        quiet_secs: 2,
+        bios: None,
+        initrd: None,
+        append: String::new(),
+        prompt: None,
+        screenshot: None,
+        dump_dtb: None,
+    };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--trace" => args.trace = true,
             "--max-steps" => args.max_steps = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--mem" => args.mem_mb = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
-            // Scripted keyboard input; "\n" escapes are expanded.
-            // virtio block device image; guest writes stay in memory.
-            // Scripted runs: stop after this many guest seconds without output.
+            "--bios" => args.bios = Some(it.next().unwrap_or_else(|| usage())),
+            "--initrd" => args.initrd = Some(it.next().unwrap_or_else(|| usage())),
+            "--append" => args.append = it.next().unwrap_or_else(|| usage()),
+            "--prompt" => args.prompt = Some(it.next().unwrap_or_else(|| usage())),
+            "--screenshot" => args.screenshot = Some(it.next().unwrap_or_else(|| usage())),
+            "--dump-dtb" => args.dump_dtb = Some(it.next().unwrap_or_else(|| usage())),
             "--quiet-secs" => args.quiet_secs = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--disk" => args.disk = Some(it.next().unwrap_or_else(|| usage())),
             "--input" => args.input = Some(it.next().unwrap_or_else(|| usage()).replace("\\n", "\n")),
@@ -43,7 +88,7 @@ fn parse_args() -> Args {
             _ => usage(),
         }
     }
-    if args.image.is_empty() {
+    if args.image.is_empty() && args.dump_dtb.is_none() {
         usage();
     }
     args
@@ -62,24 +107,35 @@ fn dump_regs(m: &Machine) {
     }
 }
 
+fn read_file(path: &String) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_else(|e| {
+        eprintln!("cannot read {path}: {e}");
+        std::process::exit(2);
+    })
+}
+
 fn main() {
     let args = parse_args();
-    let image = std::fs::read(&args.image).unwrap_or_else(|e| {
-        eprintln!("cannot read {}: {e}", args.image);
-        std::process::exit(2);
-    });
-
+    if let Some(path) = &args.dump_dtb {
+        let dtb = fdt::build(&fdt::Config { dram_size: (args.mem_mb as u64) << 20, cmdline: &args.append, initrd: None });
+        std::fs::write(path, dtb).unwrap_or_else(|e| eprintln!("cannot write {path}: {e}"));
+        return;
+    }
+    let image = read_file(&args.image);
     let mut m = Machine::new(args.mem_mb << 20);
     if let Some(path) = &args.disk {
-        match std::fs::read(path) {
-            Ok(img) => m.attach_disk(img),
-            Err(e) => {
-                eprintln!("cannot read disk {path}: {e}");
-                std::process::exit(2);
-            }
-        }
+        m.attach_disk(read_file(path));
     }
-    if let Err(e) = m.load_image(&image) {
+    let loaded = match &args.bios {
+        Some(bios) => m.boot(&BootConfig {
+            firmware: &read_file(bios),
+            kernel: &image,
+            initrd: args.initrd.as_ref().map(read_file).as_deref(),
+            cmdline: &args.append,
+        }),
+        None => m.load_image(&image),
+    };
+    if let Err(e) = loaded {
         eprintln!("load error: {e}");
         std::process::exit(2);
     }
@@ -87,7 +143,8 @@ fn main() {
     // Keyboard input: scripted, or streamed from stdin on a background thread.
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     match &args.input {
-        Some(text) => m.push_input(text.as_bytes()),
+        Some(text) if args.prompt.is_none() => m.push_input(text.as_bytes()),
+        Some(_) => {} // sent line by line below
         None => {
             std::thread::spawn(move || {
                 let mut buf = [0u8; 256];
@@ -109,6 +166,8 @@ fn main() {
     // for this much guest time (it may have background tasks that never end).
     let quiet_ticks: u64 = args.quiet_secs * TIMEBASE_HZ;
     let mut last_activity = 0u64;
+    let mut lines = args.input.iter().flat_map(|t| t.split_inclusive('\n'));
+    let mut tail = Vec::new();
 
     while m.status == Status::Running && executed < args.max_steps {
         if args.trace {
@@ -125,6 +184,13 @@ fn main() {
         if !out.is_empty() {
             stdout.write_all(&out).ok();
             stdout.flush().ok();
+        }
+        if let (Some(prompt), false) = (&args.prompt, out.is_empty()) {
+            tail.extend_from_slice(&out);
+            tail.drain(..tail.len().saturating_sub(prompt.len()));
+            if tail == prompt.as_bytes() {
+                m.push_input(lines.next().unwrap_or("").as_bytes());
+            }
         }
         if !out.is_empty() || m.has_pending_input() {
             last_activity = now;
@@ -172,6 +238,12 @@ fn main() {
             tlb.misses,
             100.0 * tlb.hits as f64 / (tlb.hits + tlb.misses) as f64
         );
+    }
+
+    if let Some(path) = &args.screenshot {
+        let mut ppm = format!("P6 {} {} 255\n", framebuffer::WIDTH, framebuffer::HEIGHT).into_bytes();
+        ppm.extend(m.cpu.bus.fb.pixels.chunks(4).flat_map(|p| [p[2], p[1], p[0]]));
+        std::fs::write(path, ppm).unwrap_or_else(|e| eprintln!("cannot write {path}: {e}"));
     }
 
     let code = match &m.status {

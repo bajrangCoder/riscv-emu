@@ -2,6 +2,6 @@
 name = "riscv-emu-core"
 version = "0.1.0"
 edition = "2021"
-description = "RV64IMAC emulator core: CPU, bus and devices. No platform dependencies."
+description = "RV64GC emulator core: CPU, MMU, devices and a WebAssembly JIT. No platform dependencies."
 
 [dependencies]

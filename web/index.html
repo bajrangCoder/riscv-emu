@@ -17,7 +17,7 @@
         <div class="chip" aria-hidden="true">RV<br />64</div>
         <div>
           <h1>riscv-emu</h1>
-          <p>RV64IMAC CPU in Rust, running in your browser via WebAssembly</p>
+          <p>RV64GC computer in Rust, running in your browser via WebAssembly</p>
         </div>
       </div>
       <span id="status" class="pill" data-state="booting">Booting</span>
@@ -30,11 +30,20 @@
           <select id="guest" class="guest-select" aria-label="Guest program">
             <option value="kernel.elf">kernel.elf · preemptive mini-OS</option>
             <option value="hello.elf">hello.elf · bare-metal shell</option>
+            <option value="devices.elf">devices.elf · screen, mouse, network demo</option>
             <option value="xv6">xv6-riscv · teaching Unix + virtio disk</option>
+            <option value="linux">Linux · real kernel, BusyBox shell</option>
           </select>
+          <div class="tabs" role="tablist" id="tabs" hidden>
+            <button role="tab" data-view="terminal" aria-controls="terminal" aria-selected="true">Serial</button>
+            <button role="tab" data-view="display" aria-controls="display" aria-selected="false">Screen</button>
+          </div>
           <span class="screen-hint">uart0 · click to type</span>
         </div>
         <div id="terminal" class="terminal"></div>
+        <div id="display" class="display" hidden>
+          <canvas id="canvas" tabindex="0" aria-label="Guest screen"></canvas>
+        </div>
       </section>
 
       <aside class="side">
@@ -59,6 +68,11 @@
             <div><dt>next</dt><dd id="next">—</dd></div>
             <div><dt>instructions</dt><dd id="instret">0</dd></div>
             <div><dt>mode</dt><dd id="mode">—</dd></div>
+            <div><dt>translated regions</dt><dd id="regions">0</dd></div>
+            <div>
+              <dt><label for="jit">JIT to WebAssembly</label></dt>
+              <dd><input id="jit" type="checkbox" checked title="Takes effect on the next boot" /></dd>
+            </div>
           </dl>
         </section>
 

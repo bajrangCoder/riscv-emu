@@ -1,5 +1,6 @@
 import { open, type Theme } from 'rioterm';
-import type { FromWorker, Stats, ToWorker } from './protocol';
+import { evdevCode } from './keys';
+import type { FromWorker, MachineConfig, Stats, ToWorker } from './protocol';
 import './style.css';
 
 const ABI = [
@@ -47,6 +48,12 @@ const ui = {
   reset: $<HTMLButtonElement>('btn-reset'),
   file: $<HTMLInputElement>('file'),
   guest: $<HTMLSelectElement>('guest'),
+  regions: $('regions'),
+  jit: $<HTMLInputElement>('jit'),
+  tabs: $('tabs'),
+  terminal: $('terminal'),
+  display: $('display'),
+  canvas: $<HTMLCanvasElement>('canvas'),
 };
 
 // ---- machine state ----------------------------------------------------------
@@ -143,6 +150,7 @@ function showStats(s: Stats) {
   ui.next.textContent = s.next.length === 4 ? `${s.next}  (compressed)` : s.next;
   ui.instret.textContent = s.instret.toLocaleString('en-US');
   ui.mode.textContent = MODES[s.mode] ?? String(s.mode);
+  ui.regions.textContent = s.regions.toLocaleString('en-US');
   ui.mips.textContent = s.mips >= 10 ? s.mips.toFixed(0) : s.mips.toFixed(1);
 
   history.push(s.mips);
@@ -174,7 +182,7 @@ const { terminal, focus } = await open($('terminal'), {
   convertEol: true,
   theme,
 });
-$('screen').addEventListener('mousedown', () => queueMicrotask(focus));
+ui.terminal.addEventListener('mousedown', () => queueMicrotask(focus));
 
 const note = (color: number, text: string) =>
   terminal.write(`\r\n\x1b[${color}m● ${text}\x1b[0m\r\n`);
@@ -200,6 +208,9 @@ worker.onmessage = (e: MessageEvent<FromWorker>) => {
     case 'stats':
       showStats(msg.stats);
       break;
+    case 'frame':
+      drawFrame(msg.width, msg.height, msg.pixels);
+      break;
     case 'exit':
       if (msg.status === 3) {
         setState('fault');
@@ -216,19 +227,84 @@ worker.onmessage = (e: MessageEvent<FromWorker>) => {
   }
 };
 
-let image: ArrayBuffer | null = null;
-let disk: ArrayBuffer | null = null;
+// ---- screen: framebuffer, keyboard and pointer -----------------------------------
 
-function boot(img: ArrayBuffer, diskImage: ArrayBuffer | null = null) {
-  image = img;
-  disk = diskImage;
+type View = 'terminal' | 'display';
+
+function show(view: View) {
+  ui.terminal.hidden = view !== 'terminal';
+  ui.display.hidden = view !== 'display';
+  for (const tab of ui.tabs.querySelectorAll<HTMLButtonElement>('[data-view]')) {
+    tab.setAttribute('aria-selected', String(tab.dataset.view === view));
+  }
+  if (view === 'display') ui.canvas.focus();
+  else focus();
+}
+ui.tabs.onclick = (e) => {
+  const view = (e.target as HTMLElement).dataset.view;
+  if (view) show(view as View);
+};
+
+const screenContext = ui.canvas.getContext('2d')!;
+
+function drawFrame(width: number, height: number, pixels: Uint8Array) {
+  if (ui.canvas.width !== width || ui.canvas.height !== height) {
+    ui.canvas.width = width;
+    ui.canvas.height = height;
+  }
+  screenContext.putImageData(new ImageData(new Uint8ClampedArray(pixels.buffer as ArrayBuffer), width, height), 0, 0);
+  if (ui.tabs.hidden) {
+    // First pixels since boot: this guest has a screen.
+    ui.tabs.hidden = false;
+    if (current?.graphical) show('display');
+  }
+}
+
+for (const type of ['keydown', 'keyup'] as const) {
+  ui.canvas.addEventListener(type, (e) => {
+    const code = evdevCode(e.code);
+    // Leave browser shortcuts alone; the guest does its own key repeat.
+    if (code === undefined || e.metaKey) return;
+    e.preventDefault();
+    if (!e.repeat) send({ type: 'key', code, down: type === 'keydown' });
+  });
+}
+
+function sendPointer(e: PointerEvent) {
+  const box = ui.canvas.getBoundingClientRect();
+  send({ type: 'pointer', x: (e.clientX - box.left) / box.width, y: (e.clientY - box.top) / box.height, pressed: (e.buttons & 1) !== 0 });
+}
+ui.canvas.addEventListener('pointerdown', (e) => {
+  e.preventDefault(); // or the default action may move focus elsewhere
+  ui.canvas.focus();
+  ui.canvas.setPointerCapture(e.pointerId);
+  sendPointer(e);
+});
+ui.canvas.addEventListener('pointermove', sendPointer);
+ui.canvas.addEventListener('pointerup', sendPointer);
+
+// ---- booting ------------------------------------------------------------------------
+
+type Guest = Omit<MachineConfig, 'jit' | 'network'> & {
+  /** Switch to the screen as soon as something is drawn on it. */
+  graphical?: boolean;
+};
+let current: Guest | null = null;
+
+/** `?net=ws://host:port` plugs the network card into a relay. */
+const network = new URLSearchParams(location.search).get('net') ?? undefined;
+
+function boot(guest: Guest) {
+  current = guest;
   prevRegs = [];
   history.fill(0);
   setState('booting');
+  ui.tabs.hidden = true;
+  show('terminal');
   terminal.write('\x1bc'); // full terminal reset
-  // Fresh copies each boot: Reset starts from the pristine disk again.
-  send({ type: 'boot', image: img.slice(0), disk: diskImage?.slice(0) });
-  focus();
+  // Messages are copied, so Reset starts from the pristine disk again.
+  const { graphical: _, ...machine } = guest;
+  send({ type: 'boot', machine: { ...machine, jit: ui.jit.checked, network } });
 }
 
 ui.run.onclick = () => {
@@ -239,20 +315,40 @@ ui.run.onclick = () => {
     send({ type: 'resume' });
     setState('running');
   }
-  focus();
+  show(ui.display.hidden ? 'terminal' : 'display');
 };
 ui.step.onclick = () => send({ type: 'step' });
-ui.reset.onclick = () => image && boot(image, disk);
+ui.reset.onclick = () => current && boot(current);
 
 // ---- guest picker -------------------------------------------------------------
 
 const GUEST_KEY = 'riscv-emu.guest';
 
-/** Bundled guests: a kernel image plus an optional virtio disk image. */
-const GUESTS: Record<string, { kernel: string; disk?: string; hint: string }> = {
-  'kernel.elf': { kernel: 'kernel.elf', hint: 'make web-assets' },
-  'hello.elf': { kernel: 'hello.elf', hint: 'make web-assets' },
-  xv6: { kernel: 'xv6-kernel.elf', disk: 'xv6-fs.img', hint: 'make xv6 web-assets' },
+interface Bundle {
+  /** Asset names; see `make web-assets`. */
+  image: string;
+  disk?: string;
+  firmware?: string;
+  initrd?: string;
+  cmdline?: string;
+  memoryMB?: number;
+  graphical?: boolean;
+  hint?: string;
+}
+
+const GUESTS: Record<string, Bundle> = {
+  'kernel.elf': { image: 'kernel.elf' },
+  'hello.elf': { image: 'hello.elf' },
+  'devices.elf': { image: 'devices.elf', firmware: 'opensbi.bin', graphical: true },
+  xv6: { image: 'xv6-kernel.elf', disk: 'xv6-fs.img', hint: 'make xv6 web-assets' },
+  linux: {
+    image: 'linux-Image',
+    firmware: 'opensbi.bin',
+    initrd: 'linux-initramfs.cpio.gz',
+    cmdline: 'console=tty0 console=ttyS0 fbcon=font:VGA8x8',
+    memoryMB: 256,
+    hint: 'make linux web-assets',
+  },
 };
 
 async function fetchAsset(name: string): Promise<ArrayBuffer | null> {
@@ -270,17 +366,22 @@ async function bootBundled(name: string) {
   }
   const guest = GUESTS[name] ?? GUESTS['kernel.elf'];
   send({ type: 'pause' }); // stop the previous guest while the new one loads
-  const [kernel, diskImage] = await Promise.all([
-    fetchAsset(guest.kernel),
-    guest.disk ? fetchAsset(guest.disk) : Promise.resolve(null),
-  ]);
-  if (!kernel || (guest.disk && !diskImage)) {
+  const parts = ['image', 'disk', 'firmware', 'initrd'] as const;
+  const files = await Promise.all(parts.map((p) => (guest[p] ? fetchAsset(guest[p]) : undefined)));
+  if (ui.guest.value !== name) return; // another guest was picked meanwhile
+  const missing = parts.filter((_, i) => files[i] === null).map((p) => guest[p]);
+  if (missing.length) {
+    current = null;
+    ui.tabs.hidden = true;
+    show('terminal');
     terminal.write('\x1bc');
     setState('halted');
-    note(33, `${guest.kernel}${guest.disk ? ` / ${guest.disk}` : ''} not found. Run \`${guest.hint}\` first.`);
+    ui.reset.disabled = true;
+    note(33, `${missing.join(', ')} not found. Run \`${guest.hint ?? 'make web-assets'}\` first.`);
     return;
   }
-  boot(kernel, diskImage);
+  const [image, disk, firmware, initrd] = files.map((f) => f ?? undefined);
+  boot({ image: image!, disk, firmware, initrd, cmdline: guest.cmdline, memoryMB: guest.memoryMB, graphical: guest.graphical });
 }
 
 ui.guest.onchange = () => {
@@ -296,7 +397,7 @@ ui.file.onchange = async () => {
   const opt = new Option(`${file.name} · your ELF`, '', true, true);
   opt.dataset.custom = '';
   ui.guest.add(opt);
-  boot(await file.arrayBuffer());
+  boot({ image: await file.arrayBuffer(), graphical: true });
 };
 
 addEventListener('resize', drawSpark);

@@ -8,3 +8,5 @@ tests/riscv-tests/
 .claude/
 third_party/
 web/public/*.img
+web/public/*.bin
+web/public/linux-*

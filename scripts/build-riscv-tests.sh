@@ -11,8 +11,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/tests/riscv-tests/src"
 OUT="$ROOT/tests/riscv-tests/build"
-SUITES="${SUITES:-rv64ui rv64um rv64ua rv64uc rv64mi rv64si}"
-V_SUITES="${V_SUITES:-rv64ui rv64um rv64ua rv64uc}"
+SUITES="${SUITES:-rv64ui rv64um rv64ua rv64uc rv64uf rv64ud rv64mi rv64si}"
+V_SUITES="${V_SUITES:-rv64ui rv64um rv64ua rv64uc rv64uf rv64ud}"
 
 CLANG="${CLANG:-}"
 if [ -z "$CLANG" ]; then
@@ -30,7 +30,6 @@ fi
 mkdir -p "$OUT"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-built=0; failed=0
 
 # env/v includes a few libc headers but only needs declarations for the
 # functions its own string.c defines. A freestanding target has no libc, so
@@ -95,15 +94,18 @@ build_v() { # <suite> <src> <name>
 build_suite() { # <env> <suite>
   for src in "$SRC/isa/$2"/*.S; do
     local name="$2-$1-$(basename "$src" .S)"
-    if "build_$1" "$2" "$src" "$name" 2>"$TMP/$name.log"; then
-      built=$((built + 1))
-    else
+    rm -f "$OUT/$name.log"
+    if ! "build_$1" "$2" "$src" "$name" 2>"$TMP/$name.log"; then
       cp "$TMP/$name.log" "$OUT/$name.log"
-      echo "  build failed: $name (see $OUT/$name.log)"; failed=$((failed + 1))
+      echo "  build failed: $name (see $OUT/$name.log)"
+      touch "$TMP/failed"
     fi
   done
 }
 
-for suite in $SUITES; do build_suite p "$suite"; done
-for suite in $V_SUITES; do build_suite v "$suite"; done
-echo "built $built tests into $OUT ($failed failed to build)"
+# One job per suite.
+for suite in $SUITES; do build_suite p "$suite" & done
+for suite in $V_SUITES; do build_suite v "$suite" & done
+wait
+[ ! -e "$TMP/failed" ] || exit 1
+echo "built $(find "$OUT" -type f ! -name '*.*' | wc -l | tr -d ' ') tests into $OUT"

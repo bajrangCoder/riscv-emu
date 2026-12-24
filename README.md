@@ -1,30 +1,35 @@
 # riscv-emu
 
-A RISC-V emulator written from scratch in Rust that runs natively or in the
-browser via WebAssembly. It boots bare-metal programs, a small preemptive
-kernel written for it, and **xv6-riscv**, MIT's teaching Unix, from a virtio disk.
+A RISC-V computer written from scratch in Rust that runs natively or in the
+browser via WebAssembly. It boots **Linux** (an unmodified Alpine kernel, to a
+shell, in about 7 seconds in a browser tab), **xv6-riscv**, and a small
+preemptive kernel written for it. In the browser, hot guest code is translated
+to WebAssembly on the fly, about ten times faster than interpreting it.
 
 ```
-core/           emulator core: CPU (RV64IMAC, M/S/U), Sv39 MMU + TLB, CLINT, PLIC, UART, virtio-blk
+core/           the machine: RV64GC CPU, Sv39 MMU, soft-float FPU, JIT, devices, device tree
 cli/            native runner and the riscv-tests runner
 wasm/           wasm-bindgen wrapper around core
 web/            Vite + TypeScript UI, rioterm terminal, emulator in a Web Worker
+web/test/       Node tests: JIT vs interpreter, xv6 usertests, Linux
 guest/hello/    bare-metal shell (polling UART, no interrupts)
 guest/kernel/   preemptive mini kernel: U-mode tasks in their own Sv39 address spaces
-scripts/        build riscv-tests and xv6 with LLVM (no GCC needed)
+guest/devices/  S-mode demo under OpenSBI: floating point, screen, mouse, network
+scripts/        build riscv-tests and xv6, assemble Linux (no GCC needed)
 ```
 
 The memory map copies QEMU's `virt` machine, so every guest also runs on
 `qemu-system-riscv64`. Use that to check behaviour when something looks off.
 
-| Address       | Device                                           |
-|---------------|--------------------------------------------------|
-| `0x0010_0000` | SiFive test finisher (power off / exit code)     |
-| `0x0200_0000` | CLINT: `mtime` (10 MHz), `mtimecmp`, `msip`      |
-| `0x0c00_0000` | PLIC: 2 contexts (M → MEIP, S → SEIP)             |
-| `0x1000_0000` | NS16550A UART, PLIC source 10                    |
-| `0x1000_1000` | virtio-mmio v2 block device, PLIC source 1       |
-| `0x8000_0000` | DRAM                                             |
+| Address       | Device                                                            |
+|---------------|-------------------------------------------------------------------|
+| `0x0010_0000` | SiFive test finisher (power off, reboot, exit code)               |
+| `0x0200_0000` | CLINT: `mtime` (10 MHz), `mtimecmp`, `msip`                       |
+| `0x0c00_0000` | PLIC: 2 contexts (M → MEIP, S → SEIP)                              |
+| `0x1000_0000` | NS16550A UART, PLIC source 10                                     |
+| `0x1000_1000` | virtio-mmio v2: disk, network, keyboard, tablet, PLIC sources 1–4 |
+| `0x4000_0000` | 640×480 linear framebuffer (not on QEMU)                          |
+| `0x8000_0000` | DRAM                                                              |
 
 ## Quick start
 
@@ -39,7 +44,70 @@ make test          # unit tests
 make xv6           # fetch + build xv6-riscv and its fs.img (needs: brew install llvm lld)
 make run-xv6       # boot xv6 natively; `make web-assets` adds it to the browser picker
 make qemu-xv6      # same xv6 on QEMU
+
+make devices       # the device demo, booted by OpenSBI (needs: brew install qemu, for its firmware)
+make linux         # download Alpine's kernel and root filesystem (64 MB)
+make run-linux     # boot Linux natively; `make web-assets` adds it to the browser picker
+make test-jit      # check the JIT against the interpreter (needs Node)
 ```
+
+## Linux
+
+`make linux` downloads two official Alpine packages, checks their SHA-256, and
+packs an initramfs from the root filesystem, the virtio modules and
+[scripts/linux-init](scripts/linux-init). The kernel is Alpine's own,
+unmodified.
+
+The boot path is the one real boards use:
+
+1. **OpenSBI** starts in M-mode at `0x8000_0000`. The `fw_dynamic` binary that
+   ships with QEMU works as is.
+2. It starts the kernel in S-mode, passing the **device tree**
+   ([core/src/fdt.rs](core/src/fdt.rs)) that describes this machine.
+3. Linux binds its stock drivers: SBI and Sstc timer, PLIC, 8250 serial,
+   virtio, and `simpledrm` for the framebuffer console.
+
+There is a shell on the serial port and another on the screen. Networking
+goes to a gateway inside the emulator
+([virtio_net.rs](core/src/devices/virtio_net.rs)) at 10.0.2.2 that answers ARP,
+DHCP and ping and serves one web page:
+
+```
+riscv-emu:~# wget -qO- http://10.0.2.2/
+Hello from the riscv-emu gateway.
+```
+
+It does not reach the internet. To connect the guest to something else, open
+the web app with `?net=ws://host:port`: raw Ethernet frames then go over that
+WebSocket, one per binary message.
+
+## JIT to WebAssembly
+
+[core/src/jit.rs](core/src/jit.rs) translates hot guest code into WebAssembly
+modules, which the browser compiles and links into the running emulator.
+
+- **Regions:** the unit is every basic block reachable from a hot entry point
+  within one 4 KiB page, so loops run inside one function with guest registers
+  in wasm locals.
+- **Memory:** RAM accesses are inlined against a table of already-checked
+  pages. Devices, page faults and first touches call back into the emulator.
+- **Traps** have one implementation. An instruction that faults, or that isn't
+  translated (CSR accesses, for example), ends the region before it executes
+  and the interpreter takes over there.
+- **Self-modifying code:** pages holding translated code are write-protected
+  in that table, so a store or a device write to one discards its regions.
+
+| Workload (Node 24, Apple silicon, approximate) | Interpreter | JIT      |
+|------------------------------------------------|-------------|----------|
+| Trial-division primes, hello                     | 65 MIPS     | 900 MIPS |
+| xv6: boot and shell commands                    | 60 MIPS     | 600 MIPS |
+| xv6 `usertests -q`, 27 billion instructions     |             | 50 s     |
+| Linux: boot, run commands, power off            |             | 9 s      |
+
+`make test-jit` runs all 244 riscv-tests with everything translated, then
+random programs both ways, comparing registers, memory, floating-point state
+and instruction counts. `node web/test/xv6.mjs` and `node web/test/linux.mjs`
+run the full guests. The native build always interprets.
 
 ## xv6-riscv
 
@@ -47,7 +115,7 @@ make qemu-xv6      # same xv6 on QEMU
 disk, with its shell, pipes, redirection, `mkdir` and file writes. It also
 passes its own `usertests -q` torture suite: 69 tests of fork/exec, pipes,
 memory exhaustion, filesystem limits and kill races, about 27 billion guest
-instructions in ~7 minutes natively, ending in `ALL TESTS PASSED`. [scripts/build-xv6.sh](scripts/build-xv6.sh) pins
+instructions, ending in `ALL TESTS PASSED`. [scripts/build-xv6.sh](scripts/build-xv6.sh) pins
 the xv6 commit and builds it with clang and ld.lld instead of a GCC
 cross-toolchain. [scripts/xv6-ld.sh](scripts/xv6-ld.sh) papers over three
 places where xv6's build relies on GNU ld behaviour that lld doesn't share:
@@ -62,7 +130,7 @@ Current xv6 needs some newer hardware, all implemented here:
   STIP follows `time >= stimecmp`
 - **Svadu** (`menvcfg.ADUE`): hardware A/D bit updates, which the MMU already did
 - **virtio-mmio v2 block device**
-  ([core/src/devices/virtio_blk.rs](core/src/devices/virtio_blk.rs)): feature
+  ([core/src/devices/virtio.rs](core/src/devices/virtio.rs)): feature
   negotiation and a split virtqueue (descriptor table, available ring, used
   ring) in guest RAM. Requests complete synchronously on `QueueNotify`, then
   raise PLIC source 1.
@@ -139,12 +207,16 @@ syscalls. `target/release/riscv-tests <dir> [filter]` runs them:
 ✔ rv64ua-v    19/19
 ✔ rv64uc-p     1/1
 ✔ rv64uc-v     1/1
+✔ rv64ud-p    12/12
+✔ rv64ud-v    12/12
+✔ rv64uf-p    11/11
+✔ rv64uf-v    11/11
 ✔ rv64ui-p    54/54
 ✔ rv64ui-v    54/54
 ✔ rv64um-p    13/13
 ✔ rv64um-v    13/13
 
-198/198 passed
+244/244 passed
 ```
 
 ## Privilege model
@@ -184,6 +256,22 @@ M, S and U modes are implemented ([core/src/cpu.rs](core/src/cpu.rs), [core/src/
   hello benchmark runs at ~100 MIPS natively, the same as before the MMU.
 - The CLI prints TLB statistics after a run that used paging.
 
+## Floating point
+
+[core/src/fpu.rs](core/src/fpu.rs) implements F and D in software. RISC-V needs
+five rounding modes and exact exception flags, which host floats don't expose.
+Results are computed exactly and rounded once. When the inexact flag is
+already set and the result is an ordinary number, a host operation gives the
+same answer, so the common case uses one. Unit tests compare 300,000 random
+operand sets with the host.
+
+## Known limits
+
+- One hart.
+- PMP registers can be written but aren't enforced, so S-mode code can
+  overwrite the firmware.
+- Disk writes stay in memory.
+
 ## Roadmap
 
 | # | Milestone | Status |
@@ -194,5 +282,5 @@ M, S and U modes are implemented ([core/src/cpu.rs](core/src/cpu.rs), [core/src/
 | 4 | CLINT timer + PLIC, UART interrupts, real WFI, preemptive mini kernel guest | ✅ |
 | 5 | Sv39 MMU + TLB, riscv-tests `v` env, per-task address spaces in the kernel | ✅ |
 | 6 | Sstc, virtio-blk, boot **xv6-riscv** (shell + usertests), in the CLI and the browser | ✅ |
-| 7 | F/D floating point, device tree, OpenSBI → boot **Linux** | ⬜ |
-| 8 | Framebuffer / virtio-gpu, input, networking, a JIT | ⬜ |
+| 7 | F/D floating point, device tree, OpenSBI, boot **Linux** in the CLI and the browser | ✅ |
+| 8 | Framebuffer, virtio input and network, JIT to WebAssembly | ✅ |

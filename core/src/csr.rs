@@ -4,6 +4,11 @@
 //! sip) are not stored separately: reads and writes go through masks onto
 //! mstatus / mie / mip, exactly as the privileged spec describes.
 
+// ---- floating point (fflags and frm are views of fcsr) ----
+pub const FFLAGS: u16 = 0x001;
+pub const FRM: u16 = 0x002;
+pub const FCSR: u16 = 0x003;
+
 // ---- supervisor ----
 pub const SSTATUS: u16 = 0x100;
 pub const SIE: u16 = 0x104;
@@ -56,6 +61,10 @@ pub const MSTATUS_SPIE: u64 = 1 << 5;
 pub const MSTATUS_MPIE: u64 = 1 << 7;
 pub const MSTATUS_SPP: u64 = 1 << 8;
 pub const MSTATUS_MPP: u64 = 3 << 11;
+/// Floating-point unit state: 0 = off (FP instructions are illegal), 3 = dirty.
+pub const MSTATUS_FS: u64 = 3 << 13;
+/// Summary: some extension state is dirty. Read-only, derived from FS.
+const MSTATUS_SD: u64 = 1 << 63;
 pub const MSTATUS_MPRV: u64 = 1 << 17;
 pub const MSTATUS_SUM: u64 = 1 << 18;
 pub const MSTATUS_MXR: u64 = 1 << 19;
@@ -92,9 +101,9 @@ const DELEGABLE_EXCEPTIONS: u64 = 0xb3ff;
 pub const VM_SUPPORTED: bool = true;
 pub const SATP_MODE_SV39: u64 = 8;
 
-/// MXL=2 (64-bit) + A, C, I, M, S, U.
+/// MXL=2 (64-bit) + A, C, D, F, I, M, S, U.
 const MISA_VALUE: u64 =
-    (2 << 62) | (1 << 0) | (1 << 2) | (1 << 8) | (1 << 12) | (1 << 18) | (1 << 20);
+    (2 << 62) | (1 << 0) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 12) | (1 << 18) | (1 << 20);
 
 pub struct Csr {
     regs: Box<[u64; 4096]>,
@@ -127,7 +136,8 @@ impl Csr {
     pub fn exists(addr: u16) -> bool {
         matches!(
             addr,
-            SSTATUS
+            FFLAGS..=FCSR
+                | SSTATUS
                 | SIE
                 | STVEC
                 | SCOUNTEREN
@@ -182,17 +192,28 @@ impl Csr {
         self.regs[addr as usize] = value;
     }
 
+    /// Host address of a stored CSR, for generated code.
+    pub(crate) fn address(&self, addr: u16) -> usize {
+        &self.regs[addr as usize] as *const u64 as usize
+    }
+
     fn sstatus_mask() -> u64 {
         let vm = if VM_SUPPORTED { MSTATUS_SUM | MSTATUS_MXR } else { 0 };
-        MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | vm
+        MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_FS | vm
+    }
+
+    fn sd(&self) -> u64 {
+        if self.raw(MSTATUS) & MSTATUS_FS == MSTATUS_FS { MSTATUS_SD } else { 0 }
     }
 
     pub fn read(&self, addr: u16) -> u64 {
         match addr {
             // TIME is served by the CPU from the CLINT; this is only a fallback.
             CYCLE | TIME | INSTRET | MCYCLE | MINSTRET => self.instret,
-            MSTATUS => self.raw(MSTATUS) | MSTATUS_XLEN,
-            SSTATUS => (self.raw(MSTATUS) & Self::sstatus_mask()) | (MSTATUS_XLEN & SSTATUS_UXL),
+            FFLAGS => self.raw(FCSR) & 0x1f,
+            FRM => self.raw(FCSR) >> 5 & 7,
+            MSTATUS => self.raw(MSTATUS) | MSTATUS_XLEN | self.sd(),
+            SSTATUS => (self.raw(MSTATUS) & Self::sstatus_mask()) | (MSTATUS_XLEN & SSTATUS_UXL) | self.sd(),
             SIE => self.raw(MIE) & self.raw(MIDELEG),
             SIP => self.raw(MIP) & self.raw(MIDELEG),
             MISA => MISA_VALUE,
@@ -210,6 +231,9 @@ impl Csr {
                 self.instret = value;
                 self.instret_written = true;
             }
+            FFLAGS => self.set_raw(FCSR, merge(self.raw(FCSR), value, 0x1f)),
+            FRM => self.set_raw(FCSR, merge(self.raw(FCSR), value << 5, 0xe0)),
+            FCSR => self.set_raw(FCSR, value & 0xff),
             MSTATUS => {
                 let vm = if VM_SUPPORTED { MSTATUS_SUM | MSTATUS_MXR | MSTATUS_TVM } else { 0 };
                 let writable = MSTATUS_SIE
@@ -218,6 +242,7 @@ impl Csr {
                     | MSTATUS_MPIE
                     | MSTATUS_SPP
                     | MSTATUS_MPP
+                    | MSTATUS_FS
                     | MSTATUS_MPRV
                     | MSTATUS_TW
                     | MSTATUS_TSR
@@ -274,7 +299,7 @@ impl Csr {
         self.raw(MCOUNTINHIBIT) & 0b100 != 0
     }
 
-    /// Hardware (CLINT/PLIC, milestone 4) raises or lowers an M-level pending bit.
+    /// Hardware (CLINT/PLIC) raises or lowers an M-level pending bit.
     pub fn set_pending(&mut self, irq: u64, pending: bool) {
         let mip = self.raw(MIP);
         self.set_raw(MIP, if pending { mip | 1 << irq } else { mip & !(1 << irq) });

@@ -6,7 +6,11 @@
 //! | Address       | Device                                  |
 //! |---------------|-----------------------------------------|
 //! | `0x0010_0000` | SiFive test finisher (power off / exit) |
+//! | `0x0200_0000` | CLINT: timer and software interrupts    |
+//! | `0x0c00_0000` | PLIC: external interrupts               |
 //! | `0x1000_0000` | NS16550A UART                           |
+//! | `0x1000_1000` | virtio-mmio slots (disk, net, input)    |
+//! | `0x4000_0000` | Linear framebuffer (not on QEMU virt)   |
 //! | `0x8000_0000` | DRAM                                    |
 
 pub mod bus;
@@ -15,6 +19,9 @@ pub mod csr;
 pub mod decode;
 pub mod devices;
 pub mod elf;
+pub mod fdt;
+pub mod fpu;
+pub mod jit;
 pub mod mmu;
 pub mod trap;
 
@@ -43,9 +50,23 @@ pub enum Status {
 /// UART status reads with no pending input before we call the guest "idle".
 const IDLE_POLLS: u32 = 2_000;
 
+/// What to boot through firmware; see [`Machine::boot`].
+#[derive(Default)]
+pub struct BootConfig<'a> {
+    pub firmware: &'a [u8],
+    /// A Linux `Image`, an ELF, or a raw binary, running in S-mode.
+    pub kernel: &'a [u8],
+    pub initrd: Option<&'a [u8]>,
+    pub cmdline: &'a str,
+}
+
 pub struct Machine {
     pub cpu: Cpu,
     pub status: Status,
+    jit: Option<jit::Jit>,
+    /// Instructions executed since power-on. Unlike `minstret`, the guest
+    /// can't write to it.
+    pub executed: u64,
     /// Set when `run` stopped early because the guest is busy-waiting on input.
     pub idle: bool,
 }
@@ -55,6 +76,8 @@ impl Machine {
         Machine {
             cpu: Cpu::new(Bus::new(dram_size)),
             status: Status::Running,
+            jit: None,
+            executed: 0,
             idle: false,
         }
     }
@@ -73,6 +96,54 @@ impl Machine {
         // Same boot convention as QEMU's reset vector: a0 = hart id, a1 = device tree.
         self.cpu.regs[10] = 0;
         self.cpu.regs[11] = 0;
+        Ok(())
+    }
+
+    /// Boot through M-mode firmware (OpenSBI's `fw_dynamic`), which then
+    /// starts `config.kernel` in S-mode with a device tree describing us.
+    pub fn boot(&mut self, config: &BootConfig) -> Result<(), String> {
+        const MB: u64 = 1 << 20;
+        let end = bus::DRAM_BASE + self.cpu.bus.dram.len() as u64;
+        self.cpu.bus.write_bytes(bus::DRAM_BASE, config.firmware)?;
+
+        // A Linux Image or raw binary goes 2 MiB in, clear of the firmware.
+        let (entry, kernel_end) = if elf::is_elf(config.kernel) {
+            (elf::load(config.kernel, &mut self.cpu.bus)?, 0)
+        } else {
+            let at = bus::DRAM_BASE + 2 * MB;
+            self.cpu.bus.write_bytes(at, config.kernel)?;
+            // The Image header's image_size also covers .bss.
+            let linux = config.kernel.get(56..60) == Some(b"RSC\x05");
+            let size = if linux { u64::from_le_bytes(config.kernel[16..24].try_into().unwrap()) } else { 0 };
+            (at, at + size.max(config.kernel.len() as u64))
+        };
+
+        // Top of RAM: device tree, with the initial RAM disk just below.
+        let dtb_at = end - 2 * MB;
+        let initrd = match config.initrd {
+            Some(data) => {
+                let at = dtb_at.checked_sub(data.len() as u64).ok_or("initrd larger than RAM")? & !0xfff;
+                if at < kernel_end {
+                    return Err(format!("kernel and initrd don't fit in {} MiB of RAM", (end - bus::DRAM_BASE) / MB));
+                }
+                self.cpu.bus.write_bytes(at, data)?;
+                Some((at, at + data.len() as u64))
+            }
+            None => None,
+        };
+        let dtb = fdt::build(&fdt::Config { dram_size: end - bus::DRAM_BASE, cmdline: config.cmdline, initrd });
+        self.cpu.bus.write_bytes(dtb_at, &dtb)?;
+
+        // struct fw_dynamic_info: magic, version, next stage address and
+        // mode (S), options, boot hart.
+        let info_at = dtb_at + MB;
+        let info = [0x4942_534f, 2, entry, 1, 0, 0].map(u64::to_le_bytes).concat();
+        self.cpu.bus.write_bytes(info_at, &info)?;
+
+        self.cpu.pc = bus::DRAM_BASE;
+        self.cpu.regs[10] = 0;
+        self.cpu.regs[11] = dtb_at;
+        self.cpu.regs[12] = info_at;
         Ok(())
     }
 
@@ -99,15 +170,23 @@ impl Machine {
             self.cpu.csr.set_pending(csr::IRQ_MTI, fired);
             self.update_sstc();
         }
-        if self.cpu.bus.attention {
-            if let Some(value) = self.cpu.bus.htif_request.take() {
-                self.serve_htif(value);
-            }
-            if let Some(reason) = self.cpu.bus.test.exit.take() {
-                self.status = Status::Exited(reason);
-            }
-            self.update_interrupts();
+        if let (Some(jit), false) = (&mut self.jit, self.cpu.bus.code.stale.is_empty()) {
+            jit.invalidate(&std::mem::take(&mut self.cpu.bus.code.stale));
         }
+        if self.cpu.bus.attention {
+            self.service_devices();
+        }
+    }
+
+    /// The guest touched a device register: act on it before the next instruction.
+    fn service_devices(&mut self) {
+        if let Some(value) = self.cpu.bus.htif_request.take() {
+            self.serve_htif(value);
+        }
+        if let Some(reason) = self.cpu.bus.test.exit.take() {
+            self.status = Status::Exited(reason);
+        }
+        self.update_interrupts();
     }
 
     /// Serve a `tohost` request, then clear `tohost` (the guest spins until it's 0).
@@ -159,8 +238,9 @@ impl Machine {
         bus.attention = false;
         let uart_line = bus.uart.irq_line();
         bus.plic.set_level(bus::UART_IRQ, uart_line);
-        let virtio_line = bus.virtio.irq_line();
-        bus.plic.set_level(bus::VIRTIO_IRQ, virtio_line);
+        for (slot, line) in bus.virtio_irqs().into_iter().enumerate() {
+            bus.plic.set_level(bus::VIRTIO_IRQ + slot, line);
+        }
         let csr = &mut self.cpu.csr;
         csr.set_pending(csr::IRQ_MTI, bus.clint.timer_pending());
         csr.set_pending(csr::IRQ_MSI, bus.clint.msip & 1 != 0);
@@ -176,16 +256,77 @@ impl Machine {
     /// then wait (for input or real time to pass) and call `advance_time`.
     pub fn run(&mut self, max_steps: u64) -> u64 {
         let mut n = 0;
+        // At a jump target, or just past an instruction that translated code
+        // left to the interpreter: a place to (re-)enter translated code.
+        let mut entry = true;
         while n < max_steps && self.status == Status::Running {
+            if self.cpu.bus.uart.empty_polls >= IDLE_POLLS {
+                self.cpu.bus.uart.empty_polls = 0;
+                self.idle = true;
+                break;
+            }
+            let mut resume = false;
+            if entry && self.jit.is_some() {
+                let translated = self.run_translated(max_steps - n);
+                n += translated;
+                if self.cpu.bus.attention {
+                    self.service_devices();
+                    continue;
+                }
+                resume = translated > 0 && self.cpu.jit_outcome == jit::Outcome::Interpret;
+                if n >= max_steps {
+                    break;
+                }
+            }
+            let pc = self.cpu.pc;
             self.step();
             n += 1;
+            entry = resume || self.cpu.pc.wrapping_sub(pc) > 4;
             if self.cpu.wfi {
                 self.idle = true;
                 break;
             }
-            if self.cpu.bus.uart.empty_polls >= IDLE_POLLS {
-                self.cpu.bus.uart.empty_polls = 0;
-                self.idle = true;
+        }
+        self.executed += n;
+        n
+    }
+
+    /// Translate hot code to WebAssembly from now on. Only useful when this
+    /// crate itself runs as WebAssembly; see [`jit`].
+    /// `hot` is how often a jump target is reached before it's translated.
+    pub fn enable_jit(&mut self, host: jit::Host, hot: u16) {
+        self.jit = Some(jit::Jit::new(host, hot));
+    }
+
+    pub fn jit(&self) -> Option<&jit::Jit> {
+        self.jit.as_ref()
+    }
+
+    /// Run translated regions back to back for as long as possible. On
+    /// return the next instruction is the interpreter's.
+    fn run_translated(&mut self, max_steps: u64) -> u64 {
+        let Some(jit) = &mut self.jit else { return 0 };
+        let mut n = 0;
+        while n < max_steps && !self.cpu.wfi && self.cpu.pending_interrupt().is_none() {
+            let Some(region) = jit.region(&mut self.cpu) else { break };
+            let retired = jit::enter(&mut self.cpu, region, (max_steps - n).min(jit::SLICE) as u32);
+            n += retired as u64;
+            jit.retired += retired as u64;
+            if !self.cpu.csr.inhibit_instret() {
+                self.cpu.csr.instret = self.cpu.csr.instret.wrapping_add(retired as u64);
+            }
+            self.cpu.bus.clint.advance(retired);
+            let bus = &mut self.cpu.bus;
+            if !bus.code.stale.is_empty() {
+                jit.invalidate(&std::mem::take(&mut bus.code.stale));
+            }
+            // Timers, and devices the region touched (also handled by step).
+            self.cpu.csr.set_pending(csr::IRQ_MTI, self.cpu.bus.clint.timer_pending());
+            if self.cpu.csr.sstc() {
+                let fired = self.cpu.bus.clint.mtime >= self.cpu.csr.raw(csr::STIMECMP);
+                self.cpu.csr.set_pending(csr::IRQ_STI, fired);
+            }
+            if self.cpu.bus.attention || self.cpu.jit_outcome == jit::Outcome::Interpret {
                 break;
             }
         }
@@ -217,11 +358,52 @@ impl Machine {
 
     /// Attach a raw disk image as the virtio block device.
     pub fn attach_disk(&mut self, image: Vec<u8>) {
-        self.cpu.bus.virtio.attach(image);
+        self.cpu.bus.blk.dev.image = image;
     }
 
     pub fn disk_image(&self) -> &[u8] {
-        self.cpu.bus.virtio.image()
+        &self.cpu.bus.blk.dev.image
+    }
+
+    /// A key went down or up. `code` is a Linux evdev key code.
+    pub fn key_event(&mut self, code: u16, down: bool) {
+        use devices::virtio_input::EV_KEY;
+        let keyboard = &mut self.cpu.bus.keyboard;
+        keyboard.dev.push(&[(EV_KEY, code, down as u32)]);
+        keyboard.notified = true;
+        self.host_event();
+    }
+
+    /// The pointer moved (0..=`ABS_MAX` on both axes) or its button changed.
+    pub fn pointer_event(&mut self, x: u32, y: u32, pressed: bool) {
+        use devices::virtio_input::{ABS_MAX, ABS_X, ABS_Y, BTN_LEFT, EV_ABS, EV_KEY};
+        let tablet = &mut self.cpu.bus.tablet;
+        tablet.dev.push(&[(EV_ABS, ABS_X, x.min(ABS_MAX)), (EV_ABS, ABS_Y, y.min(ABS_MAX)), (EV_KEY, BTN_LEFT, pressed as u32)]);
+        tablet.notified = true;
+        self.host_event();
+    }
+
+    /// Unplug the built-in gateway: frames then go through
+    /// [`Self::take_frame`] and [`Self::push_frame`].
+    pub fn use_host_network(&mut self) {
+        self.cpu.bus.net.dev.gateway = None;
+    }
+
+    pub fn take_frame(&mut self) -> Option<Vec<u8>> {
+        self.cpu.bus.net.dev.outgoing.pop_front()
+    }
+
+    pub fn push_frame(&mut self, frame: Vec<u8>) {
+        let net = &mut self.cpu.bus.net;
+        net.dev.receive(frame);
+        net.notified = true;
+        self.host_event();
+    }
+
+    /// The host gave a virtio device something to deliver.
+    fn host_event(&mut self) {
+        self.cpu.bus.run_virtio();
+        self.update_interrupts();
     }
 
     pub fn has_pending_input(&self) -> bool {

@@ -1,5 +1,9 @@
 pub mod clint;
+pub mod framebuffer;
 pub mod plic;
 pub mod test_finisher;
 pub mod uart;
+pub mod virtio;
 pub mod virtio_blk;
+pub mod virtio_input;
+pub mod virtio_net;

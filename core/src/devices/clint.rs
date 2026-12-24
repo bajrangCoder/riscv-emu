@@ -49,6 +49,13 @@ impl Clint {
         }
     }
 
+    /// Account `n` executed instructions at once.
+    pub fn advance(&mut self, n: u32) {
+        let total = self.subtick + n;
+        self.subtick = total % INSTRUCTIONS_PER_TICK;
+        self.mtime = self.mtime.wrapping_add((total / INSTRUCTIONS_PER_TICK) as u64);
+    }
+
     pub fn timer_pending(&self) -> bool {
         self.mtime >= self.mtimecmp
     }

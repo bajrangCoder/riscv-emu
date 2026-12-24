@@ -1,0 +1,3 @@
+# The JIT adds functions to the module's own table at run time.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=--growable-table"]

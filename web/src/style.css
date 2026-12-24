@@ -224,9 +224,62 @@ body {
   opacity: 0;
 }
 
+.tabs {
+  display: flex;
+  gap: 2px;
+}
+.tabs[hidden] {
+  display: none;
+}
+.tabs button {
+  font: 12px var(--mono);
+  color: var(--muted);
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+.tabs button:hover {
+  color: var(--text);
+}
+.tabs button[aria-selected='true'] {
+  color: var(--text);
+  background: var(--surface-2);
+}
+.tabs button:focus-visible {
+  outline: 2px solid var(--blue);
+}
+
+.display {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  padding: 14px;
+}
+.display canvas {
+  max-width: 100%;
+  max-height: 100%;
+  aspect-ratio: 4 / 3;
+  image-rendering: auto;
+  border-radius: 4px;
+  cursor: crosshair;
+  touch-action: none;
+  outline: none;
+}
+.display canvas:focus-visible {
+  box-shadow: 0 0 0 2px var(--border-strong);
+}
+.terminal[hidden],
+.display[hidden] {
+  display: none;
+}
+
 .terminal {
   flex: 1;
   min-height: 0;
+  margin: 12px 14px; /* not padding: rioterm sizes itself to this box */
   position: relative;
   cursor: text;
 }
@@ -234,7 +287,7 @@ body {
 /* rioterm mounts its own container inside #terminal and fits to it */
 .terminal > div {
   position: absolute !important;
-  inset: 12px 14px;
+  inset: 0;
 }
 
 /* ---- side panels ---- */
@@ -432,7 +485,7 @@ body {
     padding: 12px 16px;
   }
   .layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     padding: 0 16px 16px;
   }
   .screen {
@@ -450,7 +503,9 @@ body {
 }
 
 @media (max-width: 520px) {
-  .brand p {
+  .brand p,
+  .screen-hint,
+  .dots {
     display: none;
   }
   .controls {

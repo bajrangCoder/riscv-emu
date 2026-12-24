@@ -1,0 +1,28 @@
+#!/bin/sh
+# /init of the Linux guest: bring up devices, then a shell on the serial
+# port and another on the framebuffer console.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME=/root TERM=xterm-256color PS1='\u@\h:\w# '
+mount -t devtmpfs dev /dev
+exec </dev/ttyS0 >/dev/ttyS0 2>&1
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mkdir -p /dev/pts
+mount -t devpts pts /dev/pts
+hostname -F /etc/hostname
+
+for m in virtio_mmio virtio_blk virtio_net virtio_input evdev af_packet; do
+  modprobe $m
+done
+ip link set lo up
+if [ -e /sys/class/net/eth0 ]; then
+  ip link set eth0 up
+  udhcpc -i eth0 -n -q -t 5 -T 1 >/dev/null
+fi
+
+echo
+echo "Alpine Linux $(cat /etc/alpine-release), kernel $(uname -r) on $(uname -m)"
+echo "Try: cat /proc/cpuinfo, ping 10.0.2.2, wget -qO- http://10.0.2.2/, poweroff -f"
+echo
+[ -e /dev/tty1 ] && (while :; do setsid -c sh -l </dev/tty1 >/dev/tty1 2>&1; done) &
+cd /root
+while :; do setsid -c sh -l; done

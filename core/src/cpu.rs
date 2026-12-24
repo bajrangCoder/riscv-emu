@@ -1,7 +1,9 @@
 use crate::bus::{Bus, DRAM_BASE};
 use crate::csr::{self, Csr};
 use crate::decode::{compressed_table, imm_b, imm_i, imm_j, imm_s, imm_u};
-use crate::mmu::{Access, Tlb};
+use crate::fpu::{self, Fmt, Round, F32, F64};
+use crate::jit::Outcome;
+use crate::mmu::{Access, DirectMap, Tlb};
 use crate::trap::Exception;
 
 pub const ABI_NAMES: [&str; 32] = [
@@ -20,6 +22,8 @@ fn sext32(v: u32) -> u64 {
 
 pub struct Cpu {
     pub regs: [u64; 32],
+    /// FP registers. Singles are NaN-boxed (upper 32 bits all ones).
+    pub fregs: [u64; 32],
     pub pc: u64,
     pub mode: u8,
     pub csr: Csr,
@@ -35,6 +39,14 @@ pub struct Cpu {
     /// Recomputed by `update_paging` whenever satp, mstatus or the mode changes.
     pub(crate) xlate_fetch: bool,
     pub(crate) xlate_data: bool,
+    /// Fast path for RAM accesses; see `mmu::DirectMap`.
+    pub(crate) direct: Box<DirectMap>,
+    /// Which of its contexts fetches and loads/stores use now.
+    pub(crate) fetch_context: usize,
+    pub(crate) data_context: usize,
+    pub(crate) mxr: bool,
+    /// Result of the last callback from generated code.
+    pub(crate) jit_outcome: Outcome,
     /// Pre-expanded compressed instructions (see `decode::compressed_table`).
     rvc: &'static [u32; 65536],
 }
@@ -43,6 +55,7 @@ impl Cpu {
     pub fn new(bus: Bus) -> Self {
         Cpu {
             regs: [0; 32],
+            fregs: [0; 32],
             pc: DRAM_BASE,
             mode: MODE_MACHINE,
             csr: Csr::new(),
@@ -53,6 +66,11 @@ impl Cpu {
             tlb: Tlb::default(),
             xlate_fetch: false,
             xlate_data: false,
+            direct: Box::default(),
+            fetch_context: MODE_MACHINE as usize,
+            data_context: MODE_MACHINE as usize,
+            mxr: false,
+            jit_outcome: Outcome::Done,
             rvc: compressed_table(),
         }
     }
@@ -73,9 +91,7 @@ impl Cpu {
         // Fast path: one translation and one 4-byte read when the word can't
         // cross a page (DRAM is page-aligned, so it can't run off the end).
         if self.pc & 0xfff <= 0xffc {
-            let pa = self.translate(self.pc, Access::Fetch)?;
-            if let Ok(word) = self.bus.load(pa, 4) {
-                let word = word as u32;
+            if let Some(word) = self.fetch_word()? {
                 return if word & 3 != 3 {
                     self.expand(word & 0xffff).map(|inst| (inst, 2))
                 } else {
@@ -159,7 +175,7 @@ impl Cpu {
     /// The highest-priority interrupt that is pending, enabled and allowed to
     /// preempt the current privilege mode.
     #[inline(always)]
-    fn pending_interrupt(&self) -> Option<u64> {
+    pub(crate) fn pending_interrupt(&self) -> Option<u64> {
         let pending = self.csr.raw(csr::MIP) & self.csr.raw(csr::MIE);
         if pending == 0 {
             return None;
@@ -214,7 +230,10 @@ impl Cpu {
         true
     }
 
-    fn execute(&mut self, inst: u32, len: u64) -> Result<(), Exception> {
+    // Forced: the JIT calls this too, and an outlined copy costs the
+    // interpreter loop a quarter of its speed.
+    #[inline(always)]
+    pub(crate) fn execute(&mut self, inst: u32, len: u64) -> Result<(), Exception> {
         let illegal = Exception::IllegalInstruction(inst as u64);
         let opcode = inst & 0x7f;
         let rd = ((inst >> 7) & 0x1f) as usize;
@@ -371,6 +390,8 @@ impl Cpu {
                     }
                 };
             }
+            // LOAD-FP / STORE-FP / FMADD..FNMADD / OP-FP
+            0x07 | 0x27 | 0x43 | 0x47 | 0x4b | 0x4f | 0x53 => self.float(inst, rd, a)?,
             // FENCE / FENCE.I: single hart, no caches => nothing to do.
             0x0f => {}
             // AMO (A extension)
@@ -379,6 +400,132 @@ impl Cpu {
             0x73 => self.system(inst, rd, rs1, f3, a)?,
             _ => return Err(illegal),
         }
+        Ok(())
+    }
+
+    /// Read an FP register as `f`. An improperly boxed single reads as NaN.
+    #[inline(always)]
+    fn fget(&self, f: Fmt, r: usize) -> u64 {
+        let v = self.fregs[r];
+        if f == F64 {
+            v
+        } else if v >> 32 == 0xffff_ffff {
+            v & 0xffff_ffff
+        } else {
+            F32.nan()
+        }
+    }
+
+    #[inline(always)]
+    fn fset(&mut self, f: Fmt, r: usize, v: u64) {
+        self.fregs[r] = if f == F64 { v } else { v | 0xffff_ffff << 32 };
+    }
+
+    /// The F and D extensions.
+    fn float(&mut self, inst: u32, rd: usize, a: u64) -> Result<(), Exception> {
+        let illegal = Exception::IllegalInstruction(inst as u64);
+        if self.status() & csr::MSTATUS_FS == 0 {
+            return Err(illegal);
+        }
+        let (rs1, rs2) = (((inst >> 15) & 0x1f) as usize, ((inst >> 20) & 0x1f) as usize);
+        let f3 = (inst >> 12) & 7;
+        let opcode = inst & 0x7f;
+
+        if opcode == 0x07 || opcode == 0x27 {
+            let (f, size) = match f3 {
+                2 => (F32, 4),
+                3 => (F64, 8),
+                _ => return Err(illegal),
+            };
+            if opcode == 0x27 {
+                // Stores move raw bits, boxed or not.
+                return self.write(a.wrapping_add(imm_s(inst)), size, self.fregs[rs2]);
+            }
+            let v = self.read(a.wrapping_add(imm_i(inst)), size)?;
+            self.fset(f, rd, v);
+            self.csr.set_raw(csr::MSTATUS, self.status() | csr::MSTATUS_FS);
+            return Ok(());
+        }
+
+        let f = match (inst >> 25) & 3 {
+            0 => F32,
+            1 => F64,
+            _ => return Err(illegal), // Zfh / Q
+        };
+        let fcsr = self.csr.raw(csr::FCSR);
+        let mut flags = fcsr as u32 & 0x1f;
+        let round = || Round::from_bits(if f3 == 7 { (fcsr >> 5) as u32 & 7 } else { f3 }).ok_or(illegal);
+        let (x, y) = (self.fget(f, rs1), self.fget(f, rs2));
+        let sign = 1u64 << if f == F64 { 63 } else { 31 };
+
+        if opcode != 0x53 {
+            // FMADD, FMSUB, FNMSUB, FNMADD
+            let z = self.fget(f, (inst >> 27) as usize);
+            let (negate_product, negate_addend) = match opcode {
+                0x43 => (0, 0),
+                0x47 => (0, sign),
+                0x4b => (sign, 0),
+                _ => (sign, sign),
+            };
+            let r = fpu::fma(f, x ^ negate_product, y, z ^ negate_addend, round()?, &mut flags);
+            self.fset(f, rd, r);
+        } else {
+            let mut to_x = None; // result for an integer register instead
+            let mut to_f = 0;
+            match (inst >> 27, rs2, f3) {
+                (0x00, ..) => to_f = fpu::add(f, x, y, round()?, &mut flags),
+                (0x01, ..) => to_f = fpu::sub(f, x, y, round()?, &mut flags),
+                (0x02, ..) => to_f = fpu::mul(f, x, y, round()?, &mut flags),
+                (0x03, ..) => to_f = fpu::div(f, x, y, round()?, &mut flags),
+                (0x0b, 0, _) => to_f = fpu::sqrt(f, x, round()?, &mut flags),
+                // FSGNJ, FSGNJN, FSGNJX
+                (0x04, _, 0) => to_f = x & !sign | y & sign,
+                (0x04, _, 1) => to_f = x & !sign | !y & sign,
+                (0x04, _, 2) => to_f = x ^ y & sign,
+                (0x05, _, 0 | 1) => to_f = fpu::min_max(f, x, y, f3 == 1, &mut flags),
+                // FCVT.S.D, FCVT.D.S: rs2 names the source format
+                (0x08, 0 | 1, _) => {
+                    let from = if rs2 == 0 { F32 } else { F64 };
+                    if from == f {
+                        return Err(illegal);
+                    }
+                    to_f = fpu::convert(from, f, self.fget(from, rs1), round()?, &mut flags);
+                }
+                // FLE, FLT, FEQ
+                (0x14, _, 0) => to_x = Some(fpu::less(f, x, y, true, &mut flags) as u64),
+                (0x14, _, 1) => to_x = Some(fpu::less(f, x, y, false, &mut flags) as u64),
+                (0x14, _, 2) => to_x = Some(fpu::eq(f, x, y, &mut flags) as u64),
+                // FCVT.{W,WU,L,LU}.fmt and back
+                (0x18, 0..=3, _) => {
+                    let bits = if rs2 & 2 == 0 { 32 } else { 64 };
+                    to_x = Some(fpu::to_int(f, x, bits, rs2 & 1 == 0, round()?, &mut flags));
+                }
+                (0x1a, 0..=3, _) => {
+                    let v = match rs2 {
+                        0 => a as i32 as i64 as u64,
+                        1 => a as u32 as u64,
+                        _ => a,
+                    };
+                    let negative = rs2 & 1 == 0 && (v as i64) < 0;
+                    let magnitude = if negative { v.wrapping_neg() } else { v };
+                    to_f = fpu::from_int(f, negative, magnitude, round()?, &mut flags);
+                }
+                // FMV.X.fmt (raw bits), FCLASS, FMV.fmt.X
+                (0x1c, 0, 0) => {
+                    let raw = self.fregs[rs1];
+                    to_x = Some(if f == F64 { raw } else { sext32(raw as u32) });
+                }
+                (0x1c, 0, 1) => to_x = Some(fpu::classify(f, x)),
+                (0x1e, 0, 0) => to_f = if f == F64 { a } else { a & 0xffff_ffff },
+                _ => return Err(illegal),
+            }
+            match to_x {
+                Some(v) => self.regs[rd] = v,
+                None => self.fset(f, rd, to_f),
+            }
+        }
+        self.csr.set_raw(csr::FCSR, fcsr & !0x1f | flags as u64);
+        self.csr.set_raw(csr::MSTATUS, self.status() | csr::MSTATUS_FS);
         Ok(())
     }
 
@@ -453,6 +600,10 @@ impl Cpu {
             return false;
         }
         if writes && Csr::is_read_only(addr) {
+            return false;
+        }
+        // The FP CSRs don't exist while the FPU is off.
+        if addr <= csr::FCSR && self.status() & csr::MSTATUS_FS == 0 {
             return false;
         }
         // Sstc: S-mode may touch stimecmp only if M-mode enabled it and the time counter.
@@ -542,14 +693,18 @@ impl Cpu {
                     }
                 }
                 _ if inst >> 25 == 0x09 && (inst >> 7) & 0x1f == 0 => {
-                    // SFENCE.VMA (we flush the whole TLB regardless of address/ASID).
+                    // SFENCE.VMA rs1: one address, or everything if x0 (ASIDs are ignored).
                     if self.mode == MODE_USER
                         || !csr::VM_SUPPORTED
                         || (self.mode == MODE_SUPERVISOR && self.status() & csr::MSTATUS_TVM != 0)
                     {
                         return Err(illegal);
                     }
-                    self.tlb.flush();
+                    if rs1 != 0 {
+                        self.flush_address(a);
+                    } else {
+                        self.flush_translations();
+                    }
                 }
                 _ => return Err(illegal),
             }
@@ -574,8 +729,11 @@ impl Cpu {
         };
         if let Some(v) = new {
             self.csr.write(addr, v);
+            if addr <= csr::FCSR {
+                self.csr.set_raw(csr::MSTATUS, self.status() | csr::MSTATUS_FS);
+            }
             if addr == csr::SATP {
-                self.tlb.flush(); // new address space (we don't track ASIDs)
+                self.flush_translations(); // new address space (we don't track ASIDs)
             }
             if matches!(addr, csr::SATP | csr::MSTATUS | csr::SSTATUS) {
                 self.update_paging();

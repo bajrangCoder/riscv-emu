@@ -200,7 +200,7 @@ fn run(line: &str) {
                     sleep_ms(500);
                 }
                 uprint!("\x1b[H\x1b[2J");
-                // No floats here: the guest is built for rv64gc, but there's no FPU (yet).
+                // No floats: the kernel leaves the FPU off and doesn't save its registers.
                 let up = uptime_ms();
                 uprintln!(
                     "\x1b[1mtop\x1b[0m  up {}.{}s  (frame {}/{})\n",
