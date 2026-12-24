@@ -67,7 +67,9 @@ fn sbi(ext: usize, func: usize, a0: usize, a1: usize) -> (isize, usize) {
 fn poweroff() -> ! {
     const SRST: usize = 0x5352_5354;
     sbi(SRST, 0, 0, 0);
-    loop {}
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 fn time() -> u64 {
@@ -130,7 +132,11 @@ fn mandelbrot(cx: f64, cy: f64, scale: f64) {
                 (x, y) = (x * x - y * y + x0, 2.0 * x * y + y0);
                 n += 1;
             }
-            let rgb = if n == 96 { 0x0a0d12 } else { (n * 5).min(255) << 16 | (n * 3 + 12).min(255) << 8 | (70 + n * 2).min(255) };
+            let rgb = if n == 96 {
+                0x0a0d12
+            } else {
+                (n * 5).min(255) << 16 | (n * 3 + 12).min(255) << 8 | (70 + n * 2).min(255)
+            };
             pixel(px, py, rgb);
         }
     }
@@ -163,7 +169,11 @@ fn ping(net: &Device, rx: &mut Queue, tx: &mut Queue) -> Option<u64> {
     };
 
     let head = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
-    net.send(1, tx, &[&NET_HEADER, &head, &mac, &[8, 6, 0, 1, 8, 0, 6, 4, 0, 1], &mac, &GUEST_IP, &[0; 6], &GATEWAY_IP]);
+    net.send(
+        1,
+        tx,
+        &[&NET_HEADER, &head, &mac, &[8, 6, 0, 1, 8, 0, 6, 4, 0, 1], &mac, &GUEST_IP, &[0; 6], &GATEWAY_IP],
+    );
     let mut gateway = [0u8; 6];
     let is_reply = &mut |f: &[u8]| {
         let hit = f.len() >= 42 && f[12..14] == [8, 6] && f[20..22] == [0, 2];
@@ -175,7 +185,10 @@ fn ping(net: &Device, rx: &mut Queue, tx: &mut Queue) -> Option<u64> {
     if !wait(rx, is_reply) {
         return None;
     }
-    println!("  gateway   10.0.2.2 is at {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", gateway[0], gateway[1], gateway[2], gateway[3], gateway[4], gateway[5]);
+    println!(
+        "  gateway   10.0.2.2 is at {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        gateway[0], gateway[1], gateway[2], gateway[3], gateway[4], gateway[5]
+    );
 
     let mut icmp = *b"\x08\0\0\0\x12\x34\0\x01riscv-emu ping!!";
     let sum = checksum(&icmp);
@@ -191,7 +204,8 @@ fn ping(net: &Device, rx: &mut Queue, tx: &mut Queue) -> Option<u64> {
     ip[10..12].copy_from_slice(&sum);
     let sent = time();
     net.send(1, tx, &[&NET_HEADER, &gateway, &mac, &[8, 0], &ip, &icmp]);
-    let is_echo = &mut |f: &[u8]| f.len() >= 42 && f[12..14] == [8, 0] && f[23] == 1 && f[34] == 0 && f[38..42] == icmp[4..8];
+    let is_echo =
+        &mut |f: &[u8]| f.len() >= 42 && f[12..14] == [8, 0] && f[23] == 1 && f[34] == 0 && f[38..42] == icmp[4..8];
     wait(rx, is_echo).then(|| (time() - sent) / 10)
 }
 
@@ -205,7 +219,12 @@ extern "C" fn main(_hart: usize, dtb: *const u8) -> ! {
     let (_, spec) = sbi(BASE_EXT, 0, 0, 0);
     let (_, implementation) = sbi(BASE_EXT, 1, 0, 0);
     println!("\n\x1b[1mriscv-emu device demo\x1b[0m, running in S-mode");
-    println!("  firmware  SBI {}.{}, {}", spec >> 24, spec & 0xff_ffff, if implementation == 1 { "OpenSBI" } else { "unknown" });
+    println!(
+        "  firmware  SBI {}.{}, {}",
+        spec >> 24,
+        spec & 0xff_ffff,
+        if implementation == 1 { "OpenSBI" } else { "unknown" }
+    );
 
     let [rx, tx, keys, pointer] = unsafe { &mut *addr_of_mut!(QUEUES) };
     match Device::find(1, 0) {
@@ -266,8 +285,8 @@ extern "C" fn main(_hart: usize, dtb: *const u8) -> ! {
         }
         if let Some(t) = &tablet {
             t.receive(0, pointer, |e| match event(e) {
-                (3, 0, v) => x = v as usize * W >> 15,
-                (3, 1, v) => y = v as usize * H >> 15,
+                (3, 0, v) => x = (v as usize * W) >> 15,
+                (3, 1, v) => y = (v as usize * H) >> 15,
                 (1, 0x110, v) => down = v != 0,
                 // SYN: position and button now belong together
                 (0, ..) if screen && down => {

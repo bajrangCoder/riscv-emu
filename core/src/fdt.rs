@@ -224,7 +224,8 @@ mod tests {
 
     #[test]
     fn header_and_layout_are_consistent() {
-        let dtb = build(&Config { dram_size: 128 << 20, cmdline: "console=ttyS0", initrd: Some((0x8400_0000, 0x8480_0000)) });
+        let dtb =
+            build(&Config { dram_size: 128 << 20, cmdline: "console=ttyS0", initrd: Some((0x8400_0000, 0x8480_0000)) });
         let word = |i: usize| u32::from_be_bytes(dtb[4 * i..4 * i + 4].try_into().unwrap()) as usize;
         assert_eq!(word(0), 0xd00d_feed);
         assert_eq!(word(1), dtb.len());

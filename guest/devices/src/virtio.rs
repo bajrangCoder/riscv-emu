@@ -69,7 +69,11 @@ impl Device {
         for (i, q) in queues.iter_mut().enumerate() {
             self.write(0x030, i as u32);
             self.write(0x038, N as u32);
-            for (reg, addr) in [(0x080, q.desc.as_ptr() as u64), (0x090, q.avail.as_ptr() as u64), (0x0a0, &q.used_flags as *const u16 as u64)] {
+            for (reg, addr) in [
+                (0x080, q.desc.as_ptr() as u64),
+                (0x090, q.avail.as_ptr() as u64),
+                (0x0a0, &q.used_flags as *const u16 as u64),
+            ] {
                 self.write(reg, addr as u32);
                 self.write(reg + 4, (addr >> 32) as u32);
             }

@@ -37,8 +37,6 @@ export interface Stats {
   idle: boolean;
   /** 0 = U, 1 = S, 3 = M */
   mode: number;
-  /** Wall-clock milliseconds spent running. */
-  uptimeMs: number;
   regs: string[];
   /** Regions of guest code translated to WebAssembly. */
   regions: number;

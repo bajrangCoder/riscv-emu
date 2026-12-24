@@ -7,8 +7,8 @@ use crate::mmu::{Access, DirectMap, Tlb};
 use crate::trap::Exception;
 
 pub const ABI_NAMES: [&str; 32] = [
-    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5",
-    "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2",
+    "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
 ];
 
 pub const MODE_USER: u8 = 0;
@@ -79,10 +79,7 @@ impl Cpu {
     fn fetch16(&mut self, addr: u64) -> Result<u32, Exception> {
         // Instructions are 2-byte aligned, so a halfword never straddles a page.
         let pa = self.translate(addr, Access::Fetch)?;
-        self.bus
-            .load(pa, 2)
-            .map(|v| v as u32)
-            .map_err(|_| Exception::InstructionAccessFault(addr))
+        self.bus.load(pa, 2).map(|v| v as u32).map_err(|_| Exception::InstructionAccessFault(addr))
     }
 
     /// Fetch the instruction at `pc`. Returns (32-bit form, length in bytes).
@@ -92,11 +89,7 @@ impl Cpu {
         // cross a page (DRAM is page-aligned, so it can't run off the end).
         if self.pc & 0xfff <= 0xffc {
             if let Some(word) = self.fetch_word()? {
-                return if word & 3 != 3 {
-                    self.expand(word & 0xffff).map(|inst| (inst, 2))
-                } else {
-                    Ok((word, 4))
-                };
+                return if word & 3 != 3 { self.expand(word & 0xffff).map(|inst| (inst, 2)) } else { Ok((word, 4)) };
             }
         }
         let lo = self.fetch16(self.pc)?;
@@ -187,9 +180,9 @@ impl Cpu {
         let m_enabled = self.mode < MODE_MACHINE || ms & csr::MSTATUS_MIE != 0;
         let s_enabled = self.mode < MODE_SUPERVISOR || (self.mode == MODE_SUPERVISOR && ms & csr::MSTATUS_SIE != 0);
         use csr::{IRQ_MEI, IRQ_MSI, IRQ_MTI, IRQ_SEI, IRQ_SSI, IRQ_STI};
-        [IRQ_MEI, IRQ_MSI, IRQ_MTI, IRQ_SEI, IRQ_SSI, IRQ_STI].into_iter().find(|&irq| {
-            pending >> irq & 1 == 1 && if delegated >> irq & 1 == 1 { s_enabled } else { m_enabled }
-        })
+        [IRQ_MEI, IRQ_MSI, IRQ_MTI, IRQ_SEI, IRQ_SSI, IRQ_STI]
+            .into_iter()
+            .find(|&irq| pending >> irq & 1 == 1 && if delegated >> irq & 1 == 1 { s_enabled } else { m_enabled })
     }
 
     /// Enter a trap handler: S-mode if the cause is delegated and we're not in
@@ -213,9 +206,7 @@ impl Cpu {
         let ms = self.status();
         let ms = if to_s {
             let sie = (ms & csr::MSTATUS_SIE) >> 1;
-            (ms & !(csr::MSTATUS_SIE | csr::MSTATUS_SPIE | csr::MSTATUS_SPP))
-                | sie << 5
-                | (self.mode as u64 & 1) << 8
+            (ms & !(csr::MSTATUS_SIE | csr::MSTATUS_SPIE | csr::MSTATUS_SPP)) | sie << 5 | (self.mode as u64 & 1) << 8
         } else {
             let mie = (ms & csr::MSTATUS_MIE) >> 3;
             (ms & !(csr::MSTATUS_MIE | csr::MSTATUS_MPIE | csr::MSTATUS_MPP)) | mie << 7 | (self.mode as u64) << 11
@@ -537,7 +528,7 @@ impl Cpu {
             _ => return Err(Exception::IllegalInstruction(inst as u64)),
         };
         let is_lr = f5 == 0x02;
-        if addr % size as u64 != 0 {
+        if !addr.is_multiple_of(size as u64) {
             return Err(if is_lr {
                 Exception::LoadAddressMisaligned(addr)
             } else {
@@ -572,22 +563,18 @@ impl Cpu {
             _ => {}
         }
 
-        let old = widen(
-            self.bus
-                .load(addr, size)
-                .map_err(|_| access.access_fault(va))?,
-        );
+        let old = widen(self.bus.load(addr, size).map_err(|_| access.access_fault(va))?);
         let s = widen(src);
         let new = match f5 {
-            0x01 => s,                                        // AMOSWAP
-            0x00 => old.wrapping_add(s),                      // AMOADD
-            0x04 => old ^ s,                                  // AMOXOR
-            0x0c => old & s,                                  // AMOAND
-            0x08 => old | s,                                  // AMOOR
-            0x10 => (old as i64).min(s as i64) as u64,        // AMOMIN
-            0x14 => (old as i64).max(s as i64) as u64,        // AMOMAX
-            0x18 => old.min(s),                               // AMOMINU
-            0x1c => old.max(s),                               // AMOMAXU
+            0x01 => s,                                 // AMOSWAP
+            0x00 => old.wrapping_add(s),               // AMOADD
+            0x04 => old ^ s,                           // AMOXOR
+            0x0c => old & s,                           // AMOAND
+            0x08 => old | s,                           // AMOOR
+            0x10 => (old as i64).min(s as i64) as u64, // AMOMIN
+            0x14 => (old as i64).max(s as i64) as u64, // AMOMAX
+            0x18 => old.min(s),                        // AMOMINU
+            0x1c => old.max(s),                        // AMOMAXU
             _ => return Err(Exception::IllegalInstruction(inst as u64)),
         };
         self.bus.store(addr, size, new).map_err(|_| access.access_fault(va))?;
@@ -682,8 +669,7 @@ impl Cpu {
                 }
                 0x1050_0073 => {
                     // WFI: illegal from U, and from S when mstatus.TW is set.
-                    if self.mode == MODE_USER
-                        || (self.mode == MODE_SUPERVISOR && self.status() & csr::MSTATUS_TW != 0)
+                    if self.mode == MODE_USER || (self.mode == MODE_SUPERVISOR && self.status() & csr::MSTATUS_TW != 0)
                     {
                         return Err(illegal);
                     }
@@ -694,9 +680,7 @@ impl Cpu {
                 }
                 _ if inst >> 25 == 0x09 && (inst >> 7) & 0x1f == 0 => {
                     // SFENCE.VMA rs1: one address, or everything if x0 (ASIDs are ignored).
-                    if self.mode == MODE_USER
-                        || !csr::VM_SUPPORTED
-                        || (self.mode == MODE_SUPERVISOR && self.status() & csr::MSTATUS_TVM != 0)
+                    if self.mode == MODE_USER || (self.mode == MODE_SUPERVISOR && self.status() & csr::MSTATUS_TVM != 0)
                     {
                         return Err(illegal);
                     }
@@ -722,9 +706,9 @@ impl Cpu {
         // `time` is the CLINT's mtime; everything else lives in the CSR file.
         let old = if addr == csr::TIME { self.bus.clint.mtime } else { self.csr.read(addr) };
         let new = match f3 & 3 {
-            1 => Some(src),                                   // CSRRW(I)
-            2 => (rs1 != 0).then_some(old | src),             // CSRRS(I)
-            3 => (rs1 != 0).then_some(old & !src),            // CSRRC(I)
+            1 => Some(src),                        // CSRRW(I)
+            2 => (rs1 != 0).then_some(old | src),  // CSRRS(I)
+            3 => (rs1 != 0).then_some(old & !src), // CSRRC(I)
             _ => return Err(Exception::IllegalInstruction(inst as u64)),
         };
         if let Some(v) = new {

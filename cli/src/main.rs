@@ -117,7 +117,8 @@ fn read_file(path: &String) -> Vec<u8> {
 fn main() {
     let args = parse_args();
     if let Some(path) = &args.dump_dtb {
-        let dtb = fdt::build(&fdt::Config { dram_size: (args.mem_mb as u64) << 20, cmdline: &args.append, initrd: None });
+        let dtb =
+            fdt::build(&fdt::Config { dram_size: (args.mem_mb as u64) << 20, cmdline: &args.append, initrd: None });
         std::fs::write(path, dtb).unwrap_or_else(|e| eprintln!("cannot write {path}: {e}"));
         return;
     }

@@ -2,6 +2,7 @@
 name = "riscv-emu-cli"
 version = "0.1.0"
 edition = "2021"
+description = "Native runner for riscv-emu, and a runner for riscv-tests"
 
 [[bin]]
 name = "riscv-emu"

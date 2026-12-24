@@ -95,10 +95,6 @@ const ALL_INTERRUPTS: u64 = S_INTERRUPTS | (1 << IRQ_MSI) | (1 << IRQ_MTI) | (1 
 /// Exceptions S-mode may handle: everything except ecall-from-M (11) and reserved codes.
 const DELEGABLE_EXCEPTIONS: u64 = 0xb3ff;
 
-/// Sv39 virtual memory is implemented (see mmu.rs). With this false, satp
-/// would be Bare-only, SFENCE.VMA illegal and SUM/MXR/TVM read-only zero,
-/// which is what the spec requires of an S-mode without virtual memory.
-pub const VM_SUPPORTED: bool = true;
 pub const SATP_MODE_SV39: u64 = 8;
 
 /// MXL=2 (64-bit) + A, C, D, F, I, M, S, U.
@@ -198,12 +194,15 @@ impl Csr {
     }
 
     fn sstatus_mask() -> u64 {
-        let vm = if VM_SUPPORTED { MSTATUS_SUM | MSTATUS_MXR } else { 0 };
-        MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_FS | vm
+        MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_FS | MSTATUS_SUM | MSTATUS_MXR
     }
 
     fn sd(&self) -> u64 {
-        if self.raw(MSTATUS) & MSTATUS_FS == MSTATUS_FS { MSTATUS_SD } else { 0 }
+        if self.raw(MSTATUS) & MSTATUS_FS == MSTATUS_FS {
+            MSTATUS_SD
+        } else {
+            0
+        }
     }
 
     pub fn read(&self, addr: u16) -> u64 {
@@ -235,7 +234,6 @@ impl Csr {
             FRM => self.set_raw(FCSR, merge(self.raw(FCSR), value << 5, 0xe0)),
             FCSR => self.set_raw(FCSR, value & 0xff),
             MSTATUS => {
-                let vm = if VM_SUPPORTED { MSTATUS_SUM | MSTATUS_MXR | MSTATUS_TVM } else { 0 };
                 let writable = MSTATUS_SIE
                     | MSTATUS_MIE
                     | MSTATUS_SPIE
@@ -244,9 +242,11 @@ impl Csr {
                     | MSTATUS_MPP
                     | MSTATUS_FS
                     | MSTATUS_MPRV
+                    | MSTATUS_SUM
+                    | MSTATUS_MXR
+                    | MSTATUS_TVM
                     | MSTATUS_TW
-                    | MSTATUS_TSR
-                    | vm;
+                    | MSTATUS_TSR;
                 let mut v = merge(self.raw(MSTATUS), value, writable);
                 // MPP is WARL: 2 (reserved) is not a mode; leave the old value.
                 if (v & MSTATUS_MPP) >> 11 == 2 {
@@ -282,7 +282,7 @@ impl Csr {
             SATP => {
                 // WARL on MODE: unsupported modes leave satp unchanged.
                 let mode = value >> 60;
-                if mode == 0 || (VM_SUPPORTED && mode == SATP_MODE_SV39) {
+                if mode == 0 || mode == SATP_MODE_SV39 {
                     self.set_raw(SATP, value);
                 }
             }

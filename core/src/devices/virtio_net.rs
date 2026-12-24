@@ -269,9 +269,9 @@ impl Gateway {
 
 #[cfg(test)]
 mod tests {
-    use crate::bus::CodePages;
     use super::super::virtio::{testing::*, Virtio};
     use super::*;
+    use crate::bus::CodePages;
 
     fn arp_request() -> Vec<u8> {
         let mut f = [&[0xff; 6][..], &GUEST_MAC, &[8, 6, 0, 1, 8, 0, 6, 4, 0, 1]].concat();

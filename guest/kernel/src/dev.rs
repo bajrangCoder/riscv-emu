@@ -100,5 +100,7 @@ pub fn ticks_to_ms(ticks: u64) -> u64 {
 pub fn poweroff(code: u32) -> ! {
     let v = if code == 0 { 0x5555 } else { code << 16 | 0x3333 };
     unsafe { w32(TEST_FINISHER, v) };
-    loop {}
+    loop {
+        core::hint::spin_loop();
+    }
 }

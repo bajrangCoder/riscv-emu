@@ -17,7 +17,6 @@ let idle = false;
 let busyMs = 0;
 let busyInstret = 0;
 let mips = 0;
-let uptimeMs = 0;
 let lastStatsAt = 0;
 
 const post = (msg: FromWorker, transfer: Transferable[] = []) =>
@@ -61,7 +60,6 @@ function sendStats(force = false) {
     mips,
     idle: running && idle,
     mode: emu.mode(),
-    uptimeMs,
     regs: Array.from(emu.regs(), hex),
     regions: emu.jit_compiled(),
   };
@@ -153,7 +151,6 @@ function tick() {
     return;
   }
   const elapsed = performance.now() - start;
-  uptimeMs += elapsed;
   if (!idle) {
     busyMs += elapsed;
     busyInstret += emu.executed() - before;
@@ -208,7 +205,7 @@ self.onmessage = async (e: MessageEvent<ToWorker>) => {
       }
       running = true;
       idle = false;
-      mips = busyMs = busyInstret = uptimeMs = 0;
+      mips = busyMs = busyInstret = 0;
       idleSince = null;
       post({ type: 'ready' });
       sendStats(true);

@@ -99,7 +99,10 @@ enum Num {
     Inf,
     Nan,
     /// `m * 2^e`, with m's top bit at position `man`.
-    Finite { e: i32, m: u64 },
+    Finite {
+        e: i32,
+        m: u64,
+    },
 }
 
 fn unpack(f: Fmt, a: u64) -> (bool, Num) {
@@ -107,7 +110,11 @@ fn unpack(f: Fmt, a: u64) -> (bool, Num) {
     let exp = (a >> f.man) & ((1 << f.exp) - 1);
     let frac = a & f.man_mask();
     let num = if exp == (1 << f.exp) - 1 {
-        if frac == 0 { Num::Inf } else { Num::Nan }
+        if frac == 0 {
+            Num::Inf
+        } else {
+            Num::Nan
+        }
     } else if exp == 0 && frac == 0 {
         Num::Zero
     } else {
@@ -365,7 +372,11 @@ pub fn fma(f: Fmt, a: u64, b: u64, c: u64, rm: Round, flags: &mut u32) -> u64 {
 /// Order-preserving integer key (both zeros map to 0).
 fn key(f: Fmt, a: u64) -> i64 {
     let magnitude = (a & !f.sign_bit()) as i64;
-    if a & f.sign_bit() != 0 { -magnitude } else { magnitude }
+    if a & f.sign_bit() != 0 {
+        -magnitude
+    } else {
+        magnitude
+    }
 }
 
 /// FEQ: quiet, only signalling NaNs are invalid.
@@ -400,7 +411,11 @@ pub fn min_max(f: Fmt, a: u64, b: u64, max: bool, flags: &mut u32) -> u64 {
         _ => {
             let (ka, kb) = (key(f, a), key(f, b));
             let a_less = ka < kb || (ka == kb && a & f.sign_bit() != 0);
-            if a_less != max { a } else { b }
+            if a_less != max {
+                a
+            } else {
+                b
+            }
         }
     }
 }
@@ -409,7 +424,11 @@ pub fn classify(f: Fmt, a: u64) -> u64 {
     let sign = a & f.sign_bit() != 0;
     let magnitude = a & !f.sign_bit();
     let bit = if f.is_nan(a) {
-        if f.is_snan(a) { 8 } else { 9 }
+        if f.is_snan(a) {
+            8
+        } else {
+            9
+        }
     } else {
         // 0..=3 for negative (inf, normal, subnormal, zero), mirrored to 7..=4.
         let kind = if magnitude == f.inf() {
@@ -421,7 +440,11 @@ pub fn classify(f: Fmt, a: u64) -> u64 {
         } else {
             3
         };
-        if sign { kind } else { 7 - kind }
+        if sign {
+            kind
+        } else {
+            7 - kind
+        }
     };
     1 << bit
 }
@@ -449,11 +472,8 @@ pub fn from_int(f: Fmt, negative: bool, magnitude: u64, rm: Round, flags: &mut u
 /// Float to integer of `bits` width, saturating. The result is sign-extended
 /// from `bits` to 64, as FCVT.W[U].x requires.
 pub fn to_int(f: Fmt, a: u64, bits: u32, signed: bool, rm: Round, flags: &mut u32) -> u64 {
-    let (max, min) = if signed {
-        ((1i128 << (bits - 1)) - 1, -(1i128 << (bits - 1)))
-    } else {
-        ((1i128 << bits) - 1, 0)
-    };
+    let (max, min) =
+        if signed { ((1i128 << (bits - 1)) - 1, -(1i128 << (bits - 1))) } else { ((1i128 << bits) - 1, 0) };
     let (sign, n) = unpack(f, a);
     let (value, inexact) = match n {
         Num::Nan => (i128::MAX, false),
@@ -480,7 +500,11 @@ pub fn to_int(f: Fmt, a: u64, bits: u32, signed: bool, rm: Round, flags: &mut u3
     } else if inexact {
         *flags |= NX;
     }
-    if bits == 32 { clamped as i32 as i64 as u64 } else { clamped as u64 }
+    if bits == 32 {
+        clamped as i32 as i64 as u64
+    } else {
+        clamped as u64
+    }
 }
 
 #[cfg(test)]
@@ -502,7 +526,9 @@ mod tests {
         fn f64(&mut self) -> u64 {
             let r = self.next();
             match r % 8 {
-                0 => [0, 1 << 63, F64.inf(), F64.nan(), 1, F64.man_mask(), 1 << 52, F64.inf() - 1][(r >> 8) as usize % 8],
+                0 => {
+                    [0, 1 << 63, F64.inf(), F64.nan(), 1, F64.man_mask(), 1 << 52, F64.inf() - 1][(r >> 8) as usize % 8]
+                }
                 1..=4 => (self.next() & (F64.sign_bit() | F64.man_mask())) | (1000 + (r >> 8) % 50) << 52,
                 _ => self.next(),
             }
@@ -510,7 +536,9 @@ mod tests {
         fn f32(&mut self) -> u64 {
             let r = self.next();
             match r % 8 {
-                0 => [0, 1 << 31, F32.inf(), F32.nan(), 1, F32.man_mask(), 1 << 23, F32.inf() - 1][(r >> 8) as usize % 8],
+                0 => {
+                    [0, 1 << 31, F32.inf(), F32.nan(), 1, F32.man_mask(), 1 << 23, F32.inf() - 1][(r >> 8) as usize % 8]
+                }
                 1..=4 => (self.next() & (F32.sign_bit() | F32.man_mask())) | (110 + (r >> 8) % 30) << 23,
                 _ => self.next() & 0xffff_ffff,
             }

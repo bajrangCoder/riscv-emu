@@ -73,8 +73,13 @@ pub fn reset_counter(pid: usize) {
 // ---- programs ---------------------------------------------------------------------
 
 /// Programs the shell can `spawn`, by index.
-pub const PROGRAMS: &[(&str, extern "C" fn() -> !)] =
-    &[("counter", counter_main), ("clock", clock_main), ("primes", primes_main), ("crasher", crasher_main), ("snoop", snoop_main)];
+pub const PROGRAMS: &[(&str, extern "C" fn() -> !)] = &[
+    ("counter", counter_main),
+    ("clock", clock_main),
+    ("primes", primes_main),
+    ("crasher", crasher_main),
+    ("snoop", snoop_main),
+];
 
 /// Runs in M-mode: sleep until the next interrupt.
 pub extern "C" fn idle_main() -> ! {
@@ -105,7 +110,7 @@ pub extern "C" fn primes_main() -> ! {
     let pid = getpid();
     let mut n: u64 = 2;
     loop {
-        if (2..).take_while(|d| d * d <= n).all(|d| n % d != 0) {
+        if (2..).take_while(|d| d * d <= n).all(|d| !n.is_multiple_of(d)) {
             WORK[pid].fetch_add(1, Ordering::Relaxed);
         }
         n += 1;
@@ -117,7 +122,9 @@ pub extern "C" fn crasher_main() -> ! {
     let v: u64;
     unsafe { asm!("csrr {}, mstatus", out(reg) v) };
     uprintln!("crasher: read mstatus = {v:#x}?! (this should never print)");
-    loop {}
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 /// Tries to read the shell's stack. It isn't mapped in this task's page
@@ -127,7 +134,9 @@ pub extern "C" fn snoop_main() -> ! {
     uprintln!("snoop: peeking at the shell's stack at {target:#x}...");
     let v = unsafe { core::ptr::read_volatile(target as *const u64) };
     uprintln!("snoop: read {v:#x}. Isolation is broken!");
-    loop {}
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 // ---- shell ------------------------------------------------------------------------

@@ -25,7 +25,13 @@ pub struct Plic {
 
 impl Default for Plic {
     fn default() -> Self {
-        Plic { priority: [0; NUM_SOURCES], pending: 0, enable: [0; NUM_CONTEXTS], threshold: [0; NUM_CONTEXTS], in_service: 0 }
+        Plic {
+            priority: [0; NUM_SOURCES],
+            pending: 0,
+            enable: [0; NUM_CONTEXTS],
+            threshold: [0; NUM_CONTEXTS],
+            in_service: 0,
+        }
     }
 }
 
@@ -51,7 +57,7 @@ impl Plic {
             if candidates >> src & 1 == 0 || self.priority[src] <= self.threshold[ctx] {
                 continue;
             }
-            if best.map_or(true, |b| self.priority[src] > self.priority[b]) {
+            if best.is_none_or(|b| self.priority[src] > self.priority[b]) {
                 best = Some(src);
             }
         }

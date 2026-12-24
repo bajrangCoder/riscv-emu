@@ -155,10 +155,7 @@ pub fn expand_compressed(c: u16) -> Option<u32> {
         (1, 2) => i(imm6, 0, 0, rd, OP_IMM), // C.LI
         (1, 3) if rd == 2 => {
             // C.ADDI16SP
-            let imm = sext(
-                bit(c, 12) << 9 | bit(c, 6) << 4 | bit(c, 5) << 6 | bits(c, 4, 3) << 7 | bit(c, 2) << 5,
-                10,
-            );
+            let imm = sext(bit(c, 12) << 9 | bit(c, 6) << 4 | bit(c, 5) << 6 | bits(c, 4, 3) << 7 | bit(c, 2) << 5, 10);
             if imm == 0 {
                 return None;
             }
@@ -175,16 +172,16 @@ pub fn expand_compressed(c: u16) -> Option<u32> {
         (1, 4) => {
             let rd = rs1p;
             match bits(c, 11, 10) {
-                0 => i(shamt, rd, 5, rd, OP_IMM),           // C.SRLI
-                1 => i(shamt | 0x400, rd, 5, rd, OP_IMM),   // C.SRAI
-                2 => i(imm6, rd, 7, rd, OP_IMM),            // C.ANDI
+                0 => i(shamt, rd, 5, rd, OP_IMM),         // C.SRLI
+                1 => i(shamt | 0x400, rd, 5, rd, OP_IMM), // C.SRAI
+                2 => i(imm6, rd, 7, rd, OP_IMM),          // C.ANDI
                 _ => match (bit(c, 12), bits(c, 6, 5)) {
-                    (0, 0) => r(0x20, rdp, rd, 0, rd, OP),   // C.SUB
-                    (0, 1) => r(0, rdp, rd, 4, rd, OP),      // C.XOR
-                    (0, 2) => r(0, rdp, rd, 6, rd, OP),      // C.OR
-                    (0, 3) => r(0, rdp, rd, 7, rd, OP),      // C.AND
+                    (0, 0) => r(0x20, rdp, rd, 0, rd, OP),    // C.SUB
+                    (0, 1) => r(0, rdp, rd, 4, rd, OP),       // C.XOR
+                    (0, 2) => r(0, rdp, rd, 6, rd, OP),       // C.OR
+                    (0, 3) => r(0, rdp, rd, 7, rd, OP),       // C.AND
                     (1, 0) => r(0x20, rdp, rd, 0, rd, OP_32), // C.SUBW
-                    (1, 1) => r(0, rdp, rd, 0, rd, OP_32),   // C.ADDW
+                    (1, 1) => r(0, rdp, rd, 0, rd, OP_32),    // C.ADDW
                     _ => return None,
                 },
             }

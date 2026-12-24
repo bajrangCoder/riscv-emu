@@ -2,6 +2,7 @@
 name = "riscv-emu-wasm"
 version = "0.1.0"
 edition = "2021"
+description = "WebAssembly bindings for riscv-emu"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

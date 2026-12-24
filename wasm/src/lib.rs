@@ -56,7 +56,13 @@ impl Emulator {
     }
 
     /// Boot `kernel` in S-mode through OpenSBI, with a device tree.
-    pub fn boot(firmware: &[u8], kernel: &[u8], initrd: Option<Vec<u8>>, cmdline: &str, dram_mb: u32) -> Result<Emulator, JsError> {
+    pub fn boot(
+        firmware: &[u8],
+        kernel: &[u8],
+        initrd: Option<Vec<u8>>,
+        cmdline: &str,
+        dram_mb: u32,
+    ) -> Result<Emulator, JsError> {
         let mut m = Machine::new((dram_mb as usize) << 20);
         let config = BootConfig { firmware, kernel, initrd: initrd.as_deref(), cmdline };
         m.boot(&config).map_err(|e| JsError::new(&e))?;
@@ -86,7 +92,7 @@ impl Emulator {
     /// The screen as RGBA, if it changed since the last call.
     pub fn take_frame(&mut self) -> Option<Vec<u8>> {
         let fb = &mut self.m.cpu.bus.fb;
-        fb.take_dirty().then(|| fb.pixels.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect())
+        fb.take_dirty().then(|| fb.pixels.as_chunks::<4>().0.iter().flat_map(|&[b, g, r, _]| [r, g, b, 255]).collect())
     }
     pub fn screen_width() -> usize {
         framebuffer::WIDTH
@@ -176,11 +182,6 @@ impl Emulator {
     /// Let real time pass while the guest is idle (10 MHz timer ticks).
     pub fn advance_time(&mut self, ticks: f64) {
         self.m.advance_time(ticks as u64);
-    }
-
-    /// Guest uptime according to the CLINT timer.
-    pub fn uptime_ms(&self) -> f64 {
-        (self.m.cpu.bus.clint.mtime / 10_000) as f64
     }
 
     /// Execute exactly one instruction (for the Step button).

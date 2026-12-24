@@ -311,7 +311,11 @@ fn flow(inst: u32) -> Flow {
         },
         _ => false, // SYSTEM and anything unknown
     };
-    if translated { Flow::Next } else { Flow::Stop }
+    if translated {
+        Flow::Next
+    } else {
+        Flow::Stop
+    }
 }
 
 /// Direct jump target of the instruction at `at`, if inside the page.
@@ -641,7 +645,8 @@ impl Gen<'_> {
         self.end();
         self.i32(block as i32);
         self.local_set(BB);
-        self.op_u(op::BR, (self.depth + self.blocks - 1 - self.current) as u32); // $top
+        self.op_u(op::BR, (self.depth + self.blocks - 1 - self.current) as u32);
+        // $top
     }
 
     /// After a callback: leave if it says so. `done` instructions of this
@@ -1142,7 +1147,8 @@ fn module(function: &[u8]) -> Vec<u8> {
         m.extend_from_slice(content);
     };
     // Types, in TYPE_* order.
-    let types: [(&[u8], &[u8]); 4] = [(&[I32, I32], &[I32]), (&[I32, I64, I32], &[I64]), (&[I32, I64, I64, I32], &[]), (&[I32, I32], &[])];
+    let types: [(&[u8], &[u8]); 4] =
+        [(&[I32, I32], &[I32]), (&[I32, I64, I32], &[I64]), (&[I32, I64, I64, I32], &[]), (&[I32, I32], &[])];
     let mut t = vec![types.len() as u8];
     for (params, results) in types {
         t.push(0x60);

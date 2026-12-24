@@ -347,26 +347,23 @@ fn cause_name(code: u64) -> &'static str {
 
 // ---- system calls -----------------------------------------------------------------
 
-/// The user buffer a syscall writes to: read(a0, a1) or task_info(_, a1).
-fn a0_or_a1(num: u64, a0: u64, a1: u64) -> usize {
-    if num == SYS_READ { a0 as usize } else { a1 as usize }
-}
-
-fn buf_len(num: u64, a1: u64) -> usize {
-    if num == SYS_READ { a1 as usize } else { core::mem::size_of::<TaskInfo>() }
-}
-
 fn syscall(now: u64) {
     let k = k();
     let caller = k.current;
     let f = k.tasks[caller].frame;
     let (num, a0, a1) = (f.regs[17], f.regs[10], f.regs[11]);
 
+    // A buffer the kernel reads or writes for the caller must be the caller's own.
+    let stack = stack_range(caller);
+    let buffer_ok = match num {
+        SYS_WRITE => vm::user_can_read(stack, a0 as usize, a1 as usize),
+        SYS_READ => vm::user_can_write(stack, a0 as usize, a1 as usize),
+        SYS_TASK_INFO => vm::user_can_write(stack, a1 as usize, size_of::<TaskInfo>()),
+        _ => true,
+    };
+
     let ret: Option<u64> = match num {
-        SYS_WRITE if !vm::user_can_read(stack_range(caller), a0 as usize, a1 as usize) => Some(ERR),
-        SYS_READ | SYS_TASK_INFO if !vm::user_can_write(stack_range(caller), a0_or_a1(num, a0, a1), buf_len(num, a1)) => {
-            Some(ERR)
-        }
+        _ if !buffer_ok => Some(ERR),
         SYS_WRITE => {
             let bytes = unsafe { core::slice::from_raw_parts(a0 as *const u8, a1 as usize) };
             bytes.iter().copied().for_each(dev::putc);
@@ -410,7 +407,11 @@ fn syscall(now: u64) {
         SYS_GETPID => Some(caller as u64),
         SYS_KILL => {
             let pid = a0 as usize;
-            if pid == IDLE || pid == SHELL || pid >= MAX_TASKS || matches!(k.tasks[pid].state, State::Free | State::Exited) {
+            if pid == IDLE
+                || pid == SHELL
+                || pid >= MAX_TASKS
+                || matches!(k.tasks[pid].state, State::Free | State::Exited)
+            {
                 Some(ERR)
             } else {
                 k.tasks[pid].state = State::Exited;
@@ -428,7 +429,8 @@ fn syscall(now: u64) {
             let pid = a0 as usize;
             match k.tasks.get(pid) {
                 Some(t) if t.state != State::Free => {
-                    let info = TaskInfo { name: t.name, state: t.state, machine_mode: t.machine_mode, cpu_ticks: t.cpu_ticks };
+                    let info =
+                        TaskInfo { name: t.name, state: t.state, machine_mode: t.machine_mode, cpu_ticks: t.cpu_ticks };
                     unsafe { (a1 as *mut TaskInfo).write(info) };
                     Some(1)
                 }

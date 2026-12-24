@@ -86,9 +86,9 @@ impl Device for Block {
 
 #[cfg(test)]
 mod tests {
-    use crate::bus::CodePages;
     use super::super::virtio::{testing::*, Virtio};
     use super::*;
+    use crate::bus::CodePages;
 
     const HDR: u64 = DATA;
     const BUF: u64 = DATA + 0x1000;

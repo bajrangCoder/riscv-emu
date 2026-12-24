@@ -1,4 +1,4 @@
-//! A RISC-V (RV64IMAC) emulator core.
+//! A RISC-V (RV64GC) computer: CPU, MMU, devices and firmware boot.
 //!
 //! The memory map mirrors QEMU's `virt` machine, so the same guest binary
 //! runs here and under `qemu-system-riscv64 -machine virt -bios none`:
@@ -73,13 +73,7 @@ pub struct Machine {
 
 impl Machine {
     pub fn new(dram_size: usize) -> Self {
-        Machine {
-            cpu: Cpu::new(Bus::new(dram_size)),
-            status: Status::Running,
-            jit: None,
-            executed: 0,
-            idle: false,
-        }
+        Machine { cpu: Cpu::new(Bus::new(dram_size)), status: Status::Running, jit: None, executed: 0, idle: false }
     }
 
     /// Load an ELF file, or a raw binary placed at the start of DRAM.
@@ -361,10 +355,6 @@ impl Machine {
         self.cpu.bus.blk.dev.image = image;
     }
 
-    pub fn disk_image(&self) -> &[u8] {
-        &self.cpu.bus.blk.dev.image
-    }
-
     /// A key went down or up. `code` is a Linux evdev key code.
     pub fn key_event(&mut self, code: u16, down: bool) {
         use devices::virtio_input::EV_KEY;
@@ -378,7 +368,11 @@ impl Machine {
     pub fn pointer_event(&mut self, x: u32, y: u32, pressed: bool) {
         use devices::virtio_input::{ABS_MAX, ABS_X, ABS_Y, BTN_LEFT, EV_ABS, EV_KEY};
         let tablet = &mut self.cpu.bus.tablet;
-        tablet.dev.push(&[(EV_ABS, ABS_X, x.min(ABS_MAX)), (EV_ABS, ABS_Y, y.min(ABS_MAX)), (EV_KEY, BTN_LEFT, pressed as u32)]);
+        tablet.dev.push(&[
+            (EV_ABS, ABS_X, x.min(ABS_MAX)),
+            (EV_ABS, ABS_Y, y.min(ABS_MAX)),
+            (EV_KEY, BTN_LEFT, pressed as u32),
+        ]);
         tablet.notified = true;
         self.host_event();
     }

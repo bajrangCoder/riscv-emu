@@ -53,8 +53,8 @@ extern "C" fn kmain() -> ! {
         // real hardware and QEMU; our emulator doesn't implement PMP).
         asm!("csrw pmpaddr0, {}", in(reg) u64::MAX >> 10);
         asm!("csrw pmpcfg0, {}", in(reg) 0x1f); // NAPOT, R|W|X
-        // Let U-mode read cycle, time and instret. With S-mode present, U-mode
-        // needs the bit in both mcounteren and scounteren.
+                                                // Let U-mode read cycle, time and instret. With S-mode present, U-mode
+                                                // needs the bit in both mcounteren and scounteren.
         asm!("csrw mcounteren, {}", in(reg) 0b111);
         asm!("csrw scounteren, {}", in(reg) 0b111);
         // All traps stay in M-mode.

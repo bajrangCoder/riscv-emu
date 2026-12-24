@@ -48,7 +48,10 @@ fn main() {
             .filter(|p| p.file_name().unwrap().to_string_lossy().contains(&filter))
             .collect(),
         Err(e) => {
-            eprintln!("cannot read {}: {e}\nrun `make riscv-tests` (or scripts/build-riscv-tests.sh) first", dir.display());
+            eprintln!(
+                "cannot read {}: {e}\nrun `make riscv-tests` (or scripts/build-riscv-tests.sh) first",
+                dir.display()
+            );
             std::process::exit(2);
         }
     };

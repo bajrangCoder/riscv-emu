@@ -1,5 +1,5 @@
 //! A tiny bare-metal RISC-V program: boot banner plus a mini shell.
-//! Runs on our emulator and on `qemu-system-riscv64 -machine virt -bios none`.
+//! Runs on riscv-emu and on `qemu-system-riscv64 -machine virt -bios none`.
 
 #![no_std]
 #![no_main]
@@ -51,7 +51,9 @@ fn getc() -> u8 {
 fn poweroff(code: u32) -> ! {
     let v = if code == 0 { 0x5555 } else { code << 16 | 0x3333 };
     unsafe { write_volatile(TEST_FINISHER, v) };
-    loop {}
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 struct Console;
@@ -229,12 +231,12 @@ fn mandel_iter(cx: i64, cy: i64, max: usize) -> usize {
     const SHIFT: i64 = 13;
     let (mut x, mut y) = (0i64, 0i64);
     for i in 0..max {
-        let x2 = x * x >> SHIFT;
-        let y2 = y * y >> SHIFT;
+        let x2 = (x * x) >> SHIFT;
+        let y2 = (y * y) >> SHIFT;
         if x2 + y2 > 4 << SHIFT {
             return i;
         }
-        y = (2 * x * y >> SHIFT) + cy;
+        y = ((2 * x * y) >> SHIFT) + cy;
         x = x2 - y2 + cx;
     }
     max
@@ -247,8 +249,18 @@ fn mandel(cols: u64) {
     const MAX: usize = 64;
     // Deep navy -> violet -> orange -> pale yellow.
     const RAMP: [(u8, u8, u8); 12] = [
-        (12, 14, 40), (25, 24, 82), (54, 31, 120), (92, 38, 140), (134, 48, 138), (176, 65, 118),
-        (212, 92, 90), (236, 128, 64), (247, 168, 56), (250, 205, 92), (252, 232, 150), (255, 248, 214),
+        (12, 14, 40),
+        (25, 24, 82),
+        (54, 31, 120),
+        (92, 38, 140),
+        (134, 48, 138),
+        (176, 65, 118),
+        (212, 92, 90),
+        (236, 128, 64),
+        (247, 168, 56),
+        (250, 205, 92),
+        (252, 232, 150),
+        (255, 248, 214),
     ];
     // sqrt mapping spreads the ramp over the narrow band near the set's edge.
     let isqrt = |n: usize| (0..).take_while(|k: &usize| k * k <= n).last().unwrap_or(0);

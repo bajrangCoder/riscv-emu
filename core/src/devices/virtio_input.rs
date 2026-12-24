@@ -116,9 +116,9 @@ impl Device for Input {
 
 #[cfg(test)]
 mod tests {
-    use crate::bus::CodePages;
     use super::super::virtio::{testing::*, Virtio};
     use super::*;
+    use crate::bus::CodePages;
 
     #[test]
     fn events_wait_for_buffers_and_arrive_in_order() {

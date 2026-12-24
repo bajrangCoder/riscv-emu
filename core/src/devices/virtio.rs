@@ -171,10 +171,28 @@ impl<D: Device> Virtio<D> {
         (match offset {
             0x000 => MAGIC,
             0x004 => 2, // version
-            0x008 => if self.dev.present() { D::ID } else { 0 },
+            0x008 => {
+                if self.dev.present() {
+                    D::ID
+                } else {
+                    0
+                }
+            }
             0x00c => VENDOR_QEMU,
-            0x010 => if self.device_features_sel < 2 { (features >> (32 * self.device_features_sel)) as u32 } else { 0 },
-            0x034 => if queue.is_some() { QUEUE_NUM_MAX } else { 0 },
+            0x010 => {
+                if self.device_features_sel < 2 {
+                    (features >> (32 * self.device_features_sel)) as u32
+                } else {
+                    0
+                }
+            }
+            0x034 => {
+                if queue.is_some() {
+                    QUEUE_NUM_MAX
+                } else {
+                    0
+                }
+            }
             0x044 => queue.map_or(0, |q| q.ready),
             0x060 => self.interrupt_status,
             0x070 => self.status,
@@ -287,7 +305,9 @@ pub mod testing {
     /// Set up queue `q` the way a driver does, with its rings in low RAM.
     pub fn enable_queue<D: Device>(v: &mut Virtio<D>, q: u32) {
         let ring = (BASE + 0x2000 * q as u64) as u32;
-        for (reg, val) in [(0x030, q), (0x038, 8), (0x080, ring), (0x090, ring + 0x400), (0x0a0, ring + 0x800), (0x044, 1)] {
+        for (reg, val) in
+            [(0x030, q), (0x038, 8), (0x080, ring), (0x090, ring + 0x400), (0x0a0, ring + 0x800), (0x044, 1)]
+        {
             v.write(reg, 4, val as u64);
         }
     }
